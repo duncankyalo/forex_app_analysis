@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="duncan's_ledger">
+  <rect width="512" height="512" rx="112" fill="#0B1410" />
+  <rect x="28" y="28" width="456" height="456" rx="88" fill="none" stroke="#F59E0B" stroke-opacity="0.35" stroke-width="6" />
+  <!-- Stylized candlestick + rising ledger bars -->
+  <line x1="150" y1="360" x2="150" y2="215" stroke="#10B981" stroke-width="14" stroke-linecap="round" />
+  <rect x="128" y="255" width="44" height="72" rx="10" fill="#10B981" />
+  <line x1="256" y1="350" x2="256" y2="145" stroke="#F59E0B" stroke-width="14" stroke-linecap="round" />
+  <rect x="234" y="185" width="44" height="118" rx="10" fill="#F59E0B" />
+  <line x1="362" y1="320" x2="362" y2="115" stroke="#10B981" stroke-width="14" stroke-linecap="round" />
+  <rect x="340" y="148" width="44" height="122" rx="10" fill="#10B981" />
+  <path d="M116 396 L396 396" stroke="#F59E0B" stroke-width="12" stroke-linecap="round" opacity="0.85" />
+</svg>

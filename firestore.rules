@@ -1,0 +1,322 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ─── Global Security Primitives ─────────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPair(pair) {
+      return pair in ['EUR/USD', 'GBP/USD', 'USD/JPY', 'USD/CHF', 'AUD/USD', 'USD/CAD', 'EUR/JPY', 'GBP/JPY', 'XAU/USD'];
+    }
+
+    function isValidCurrency(curr) {
+      return curr in ['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF', 'KES'];
+    }
+
+    function isValidSafeUrl(url) {
+      return url is string && url.size() <= 500 && (url == '' || url.matches('^https://[^\\s]+$'));
+    }
+
+    // ─── Entity Validation Blueprints ───────────────────────────────────────
+    function isValidUserProfile(data, userId) {
+      return data.uid is string && data.uid == request.auth.uid && data.uid == userId
+        && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && isValidCurrency(data.baseCurrency)
+        && data.defaultBalance is number && data.defaultBalance >= 10 && data.defaultBalance <= 100000000
+        && data.defaultRiskPercent is number && data.defaultRiskPercent >= 0.05 && data.defaultRiskPercent <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBotStrategy(data, userId) {
+      return data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidPair(data.pair)
+        && data.timeframe in ['M15', 'H1', 'H4', 'D1']
+        && data.strategyType in ['EMA_CROSS', 'RSI_REVERSION', 'BREAKOUT_ATR', 'LONDON_OPEN']
+        && data.fastPeriod is number && data.fastPeriod >= 2 && data.fastPeriod <= 100
+        && data.slowPeriod is number && data.slowPeriod >= 5 && data.slowPeriod <= 300
+        && data.rsiPeriod is number && data.rsiPeriod >= 2 && data.rsiPeriod <= 50
+        && data.stopLossPips is number && data.stopLossPips >= 2 && data.stopLossPips <= 2000
+        && data.takeProfitPips is number && data.takeProfitPips >= 2 && data.takeProfitPips <= 5000
+        && data.riskPercent is number && data.riskPercent >= 0.05 && data.riskPercent <= 20
+        && data.spreadPips is number && data.spreadPips >= 0 && data.spreadPips <= 50
+        && data.slippagePips is number && data.slippagePips >= 0 && data.slippagePips <= 50
+        && data.maxDailyLossPercent is number && data.maxDailyLossPercent >= 0.5 && data.maxDailyLossPercent <= 50
+        && data.marketRegimeFilter in ['ALL', 'TRENDING', 'RANGING']
+        && data.status in ['DEMO_PAUSED', 'DEMO_ACTIVE']
+        && data.lastBacktestReturnPct is number && data.lastBacktestReturnPct >= -100 && data.lastBacktestReturnPct <= 10000
+        && data.lastBacktestDrawdownPct is number && data.lastBacktestDrawdownPct >= 0 && data.lastBacktestDrawdownPct <= 100
+        && data.lastBacktestWinRate is number && data.lastBacktestWinRate >= 0 && data.lastBacktestWinRate <= 100
+        && data.lastBacktestProfitFactor is number && data.lastBacktestProfitFactor >= 0 && data.lastBacktestProfitFactor <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaperTrade(data, userId) {
+      return data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.strategyName is string && data.strategyName.size() >= 1 && data.strategyName.size() <= 80
+        && isValidPair(data.pair)
+        && data.direction in ['BUY', 'SELL']
+        && data.lots is number && data.lots >= 0.01 && data.lots <= 1000
+        && data.entryPrice is number && data.entryPrice > 0 && data.entryPrice < 100000
+        && data.exitPrice is number && data.exitPrice > 0 && data.exitPrice < 100000
+        && data.stopLoss is number && data.stopLoss > 0 && data.stopLoss < 100000
+        && data.takeProfit is number && data.takeProfit > 0 && data.takeProfit < 100000
+        && data.spreadCost is number && data.spreadCost >= 0 && data.spreadCost <= 1000000
+        && data.slippageCost is number && data.slippageCost >= 0 && data.slippageCost <= 1000000
+        && data.pnl is number && data.pnl >= -10000000 && data.pnl <= 10000000
+        && data.rMultiple is number && data.rMultiple >= -100 && data.rMultiple <= 100
+        && data.regime in ['TRENDING', 'RANGING', 'VOLATILE']
+        && data.outcome in ['WIN', 'LOSS', 'BREAKEVEN']
+        && data.executedAt is string && data.executedAt.size() >= 1 && data.executedAt.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPositionPreset(data, userId) {
+      return data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && isValidPair(data.pair)
+        && isValidCurrency(data.accountCurrency)
+        && data.accountBalance is number && data.accountBalance >= 10 && data.accountBalance <= 100000000
+        && data.riskPercent is number && data.riskPercent >= 0.05 && data.riskPercent <= 20
+        && data.stopLossPips is number && data.stopLossPips >= 1 && data.stopLossPips <= 5000
+        && data.takeProfitPips is number && data.takeProfitPips >= 1 && data.takeProfitPips <= 10000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, userId) {
+      return data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidPair(data.pair)
+        && data.direction in ['BUY', 'SELL']
+        && data.entryPrice is number && data.entryPrice > 0 && data.entryPrice < 100000
+        && data.exitPrice is number && data.exitPrice >= 0 && data.exitPrice < 100000
+        && data.stopLossPrice is number && data.stopLossPrice > 0 && data.stopLossPrice < 100000
+        && data.takeProfitPrice is number && data.takeProfitPrice >= 0 && data.takeProfitPrice < 100000
+        && data.lots is number && data.lots >= 0.01 && data.lots <= 1000
+        && data.riskAmount is number && data.riskAmount >= 0 && data.riskAmount <= 10000000
+        && data.pnl is number && data.pnl >= -10000000 && data.pnl <= 10000000
+        && data.rMultiple is number && data.rMultiple >= -100 && data.rMultiple <= 100
+        && data.setupTag is string && data.setupTag.size() >= 1 && data.setupTag.size() <= 40
+        && data.session in ['SYDNEY', 'TOKYO', 'LONDON', 'NEW_YORK', 'OVERLAP']
+        && data.notes is string && data.notes.size() <= 1000
+        && isValidSafeUrl(data.chartUrl)
+        && data.outcome in ['WIN', 'LOSS', 'BREAKEVEN', 'OPEN']
+        && data.tradeDate is string && data.tradeDate.size() >= 10 && data.tradeDate.size() <= 20
+        && data.tradeDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNewsAlertPref(data, userId) {
+      return data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.eventCode is string && data.eventCode.size() >= 2 && data.eventCode.size() <= 32
+        && data.eventCode.matches('^[A-Z0-9_]+$')
+        && data.eventTitle is string && data.eventTitle.size() >= 1 && data.eventTitle.size() <= 100
+        && data.currency in ['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF']
+        && data.minutesBefore is number && data.minutesBefore >= 5 && data.minutesBefore <= 1440
+        && data.enabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // ─── User Profile (Private PII Isolated) ────────────────────────────────
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId) && isVerifiedEmail() && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().keys().hasAll(['uid', 'email', 'displayName', 'baseCurrency', 'defaultBalance', 'defaultRiskPercent', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'baseCurrency', 'defaultBalance', 'defaultRiskPercent', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) && isVerifiedEmail() && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'baseCurrency', 'defaultBalance', 'defaultRiskPercent', 'updatedAt']);
+
+      allow delete: if false;
+
+      // ─── Algorithmic Bot Strategies ───────────────────────────────────────
+      match /botStrategies/{strategyId} {
+        allow get: if isValidId(userId) && isValidId(strategyId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(strategyId) && isVerifiedEmail() && isOwner(userId)
+          && isValidBotStrategy(incoming(), userId)
+          && incoming().keys().hasAll([
+            'ownerId', 'name', 'pair', 'timeframe', 'strategyType',
+            'fastPeriod', 'slowPeriod', 'rsiPeriod', 'stopLossPips', 'takeProfitPips',
+            'riskPercent', 'spreadPips', 'slippagePips', 'maxDailyLossPercent',
+            'marketRegimeFilter', 'status', 'lastBacktestReturnPct',
+            'lastBacktestDrawdownPct', 'lastBacktestWinRate', 'lastBacktestProfitFactor',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'name', 'pair', 'timeframe', 'strategyType',
+            'fastPeriod', 'slowPeriod', 'rsiPeriod', 'stopLossPips', 'takeProfitPips',
+            'riskPercent', 'spreadPips', 'slippagePips', 'maxDailyLossPercent',
+            'marketRegimeFilter', 'status', 'lastBacktestReturnPct',
+            'lastBacktestDrawdownPct', 'lastBacktestWinRate', 'lastBacktestProfitFactor',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) && isValidId(strategyId) && isVerifiedEmail() && isOwner(userId)
+          && isValidBotStrategy(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'pair', 'timeframe', 'strategyType',
+              'fastPeriod', 'slowPeriod', 'rsiPeriod', 'stopLossPips', 'takeProfitPips',
+              'riskPercent', 'spreadPips', 'slippagePips', 'maxDailyLossPercent',
+              'marketRegimeFilter', 'status', 'lastBacktestReturnPct',
+              'lastBacktestDrawdownPct', 'lastBacktestWinRate', 'lastBacktestProfitFactor',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(userId) && isValidId(strategyId) && isVerifiedEmail() && isOwner(userId);
+      }
+
+      // ─── Demo Paper Trades ────────────────────────────────────────────────
+      match /paperTrades/{tradeId} {
+        allow get: if isValidId(userId) && isValidId(tradeId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(tradeId) && isVerifiedEmail() && isOwner(userId)
+          && isValidPaperTrade(incoming(), userId)
+          && incoming().keys().hasAll([
+            'ownerId', 'strategyName', 'pair', 'direction', 'lots',
+            'entryPrice', 'exitPrice', 'stopLoss', 'takeProfit',
+            'spreadCost', 'slippageCost', 'pnl', 'rMultiple',
+            'regime', 'outcome', 'executedAt', 'createdAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'strategyName', 'pair', 'direction', 'lots',
+            'entryPrice', 'exitPrice', 'stopLoss', 'takeProfit',
+            'spreadCost', 'slippageCost', 'pnl', 'rMultiple',
+            'regime', 'outcome', 'executedAt', 'createdAt'
+          ])
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(tradeId) && isVerifiedEmail() && isOwner(userId);
+      }
+
+      // ─── Position Calculator Presets ──────────────────────────────────────
+      match /presets/{presetId} {
+        allow get: if isValidId(userId) && isValidId(presetId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(presetId) && isVerifiedEmail() && isOwner(userId)
+          && isValidPositionPreset(incoming(), userId)
+          && incoming().keys().hasAll(['ownerId', 'name', 'pair', 'accountCurrency', 'accountBalance', 'riskPercent', 'stopLossPips', 'takeProfitPips', 'createdAt'])
+          && incoming().keys().hasOnly(['ownerId', 'name', 'pair', 'accountCurrency', 'accountBalance', 'riskPercent', 'stopLossPips', 'takeProfitPips', 'createdAt'])
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(presetId) && isVerifiedEmail() && isOwner(userId);
+      }
+
+      // ─── Trading Journal Entries ──────────────────────────────────────────
+      match /journalEntries/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(entryId) && isVerifiedEmail() && isOwner(userId)
+          && isValidJournalEntry(incoming(), userId)
+          && incoming().keys().hasAll([
+            'ownerId', 'pair', 'direction', 'entryPrice', 'exitPrice',
+            'stopLossPrice', 'takeProfitPrice', 'lots', 'riskAmount', 'pnl',
+            'rMultiple', 'setupTag', 'session', 'notes', 'chartUrl',
+            'outcome', 'tradeDate', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'pair', 'direction', 'entryPrice', 'exitPrice',
+            'stopLossPrice', 'takeProfitPrice', 'lots', 'riskAmount', 'pnl',
+            'rMultiple', 'setupTag', 'session', 'notes', 'chartUrl',
+            'outcome', 'tradeDate', 'createdAt', 'updatedAt'
+          ])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) && isValidId(entryId) && isVerifiedEmail() && isOwner(userId)
+          && isValidJournalEntry(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'pair', 'direction', 'entryPrice', 'exitPrice',
+            'stopLossPrice', 'takeProfitPrice', 'lots', 'riskAmount', 'pnl',
+            'rMultiple', 'setupTag', 'session', 'notes', 'chartUrl',
+            'outcome', 'tradeDate', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(entryId) && isVerifiedEmail() && isOwner(userId);
+      }
+
+      // ─── Economic News Alert Preferences ──────────────────────────────────
+      match /newsAlerts/{alertId} {
+        allow get: if isValidId(userId) && isValidId(alertId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(alertId) && isVerifiedEmail() && isOwner(userId)
+          && isValidNewsAlertPref(incoming(), userId)
+          && incoming().keys().hasAll(['ownerId', 'eventCode', 'eventTitle', 'currency', 'minutesBefore', 'enabled', 'updatedAt'])
+          && incoming().keys().hasOnly(['ownerId', 'eventCode', 'eventTitle', 'currency', 'minutesBefore', 'enabled', 'updatedAt'])
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) && isValidId(alertId) && isVerifiedEmail() && isOwner(userId)
+          && isValidNewsAlertPref(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().eventCode == existing().eventCode
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['minutesBefore', 'enabled', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(alertId) && isVerifiedEmail() && isOwner(userId);
+      }
+    }
+  }
+}

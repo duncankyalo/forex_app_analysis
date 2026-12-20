@@ -1,0 +1,6 @@
+{
+  "name": "PipLedger",
+  "description": "Personal algorithmic forex bot simulator, backtester with spread and slippage modeling, position size and risk calculator, trading journal analytics, and live market session and news alert monitor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

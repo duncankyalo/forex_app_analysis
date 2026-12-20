@@ -1,0 +1,417 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private trader profile and workspace preferences stored per authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Trader display name."
+        },
+        "baseCurrency": {
+          "type": "string",
+          "enum": ["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "KES"],
+          "description": "Default account currency for position calculations."
+        },
+        "defaultBalance": {
+          "type": "number",
+          "description": "Default paper/trading account balance in baseCurrency."
+        },
+        "defaultRiskPercent": {
+          "type": "number",
+          "description": "Default risk per trade percentage."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "baseCurrency", "defaultBalance", "defaultRiskPercent", "createdAt", "updatedAt"]
+    },
+    "BotStrategy": {
+      "title": "BotStrategy",
+      "description": "Saved personal algorithmic forex bot rule configuration and latest backtest metrics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "pair": {
+          "type": "string",
+          "enum": ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "EUR/JPY", "GBP/JPY", "XAU/USD"]
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["M15", "H1", "H4", "D1"]
+        },
+        "strategyType": {
+          "type": "string",
+          "enum": ["EMA_CROSS", "RSI_REVERSION", "BREAKOUT_ATR", "LONDON_OPEN"]
+        },
+        "fastPeriod": {
+          "type": "number"
+        },
+        "slowPeriod": {
+          "type": "number"
+        },
+        "rsiPeriod": {
+          "type": "number"
+        },
+        "stopLossPips": {
+          "type": "number"
+        },
+        "takeProfitPips": {
+          "type": "number"
+        },
+        "riskPercent": {
+          "type": "number"
+        },
+        "spreadPips": {
+          "type": "number"
+        },
+        "slippagePips": {
+          "type": "number"
+        },
+        "maxDailyLossPercent": {
+          "type": "number"
+        },
+        "marketRegimeFilter": {
+          "type": "string",
+          "enum": ["ALL", "TRENDING", "RANGING"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["DEMO_PAUSED", "DEMO_ACTIVE"]
+        },
+        "lastBacktestReturnPct": {
+          "type": "number"
+        },
+        "lastBacktestDrawdownPct": {
+          "type": "number"
+        },
+        "lastBacktestWinRate": {
+          "type": "number"
+        },
+        "lastBacktestProfitFactor": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId", "name", "pair", "timeframe", "strategyType",
+        "fastPeriod", "slowPeriod", "rsiPeriod", "stopLossPips", "takeProfitPips",
+        "riskPercent", "spreadPips", "slippagePips", "maxDailyLossPercent",
+        "marketRegimeFilter", "status", "lastBacktestReturnPct",
+        "lastBacktestDrawdownPct", "lastBacktestWinRate", "lastBacktestProfitFactor",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "PaperTrade": {
+      "title": "PaperTrade",
+      "description": "Demo account trade executed by the algorithmic bot simulator including realistic spread and slippage costs.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "strategyName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "pair": {
+          "type": "string",
+          "enum": ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "EUR/JPY", "GBP/JPY", "XAU/USD"]
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY", "SELL"]
+        },
+        "lots": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "exitPrice": {
+          "type": "number"
+        },
+        "stopLoss": {
+          "type": "number"
+        },
+        "takeProfit": {
+          "type": "number"
+        },
+        "spreadCost": {
+          "type": "number"
+        },
+        "slippageCost": {
+          "type": "number"
+        },
+        "pnl": {
+          "type": "number"
+        },
+        "rMultiple": {
+          "type": "number"
+        },
+        "regime": {
+          "type": "string",
+          "enum": ["TRENDING", "RANGING", "VOLATILE"]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["WIN", "LOSS", "BREAKEVEN"]
+        },
+        "executedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId", "strategyName", "pair", "direction", "lots",
+        "entryPrice", "exitPrice", "stopLoss", "takeProfit",
+        "spreadCost", "slippageCost", "pnl", "rMultiple",
+        "regime", "outcome", "executedAt", "createdAt"
+      ]
+    },
+    "PositionPreset": {
+      "title": "PositionPreset",
+      "description": "Saved position size and risk calculator preset.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "pair": {
+          "type": "string",
+          "enum": ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "EUR/JPY", "GBP/JPY", "XAU/USD"]
+        },
+        "accountCurrency": {
+          "type": "string",
+          "enum": ["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "KES"]
+        },
+        "accountBalance": {
+          "type": "number"
+        },
+        "riskPercent": {
+          "type": "number"
+        },
+        "stopLossPips": {
+          "type": "number"
+        },
+        "takeProfitPips": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "pair", "accountCurrency", "accountBalance", "riskPercent", "stopLossPips", "takeProfitPips", "createdAt"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Manual or imported forex trade log entry for performance analytics.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pair": {
+          "type": "string",
+          "enum": ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "EUR/JPY", "GBP/JPY", "XAU/USD"]
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY", "SELL"]
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "exitPrice": {
+          "type": "number"
+        },
+        "stopLossPrice": {
+          "type": "number"
+        },
+        "takeProfitPrice": {
+          "type": "number"
+        },
+        "lots": {
+          "type": "number"
+        },
+        "riskAmount": {
+          "type": "number"
+        },
+        "pnl": {
+          "type": "number"
+        },
+        "rMultiple": {
+          "type": "number"
+        },
+        "setupTag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "session": {
+          "type": "string",
+          "enum": ["SYDNEY", "TOKYO", "LONDON", "NEW_YORK", "OVERLAP"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "chartUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["WIN", "LOSS", "BREAKEVEN", "OPEN"]
+        },
+        "tradeDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 20,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId", "pair", "direction", "entryPrice", "exitPrice",
+        "stopLossPrice", "takeProfitPrice", "lots", "riskAmount", "pnl",
+        "rMultiple", "setupTag", "session", "notes", "chartUrl",
+        "outcome", "tradeDate", "createdAt", "updatedAt"
+      ]
+    },
+    "NewsAlertPref": {
+      "title": "NewsAlertPref",
+      "description": "High-impact economic event alert preference for a trader.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_]+$"
+        },
+        "eventTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF"]
+        },
+        "minutesBefore": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "eventCode", "eventTitle", "currency", "minutesBefore", "enabled", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated private trader profile and preferences."
+    },
+    "/users/{userId}/botStrategies/{strategyId}": {
+      "schema": { "$ref": "#/entities/BotStrategy" },
+      "description": "User's saved algorithmic forex bot strategies and backtest summaries."
+    },
+    "/users/{userId}/paperTrades/{tradeId}": {
+      "schema": { "$ref": "#/entities/PaperTrade" },
+      "description": "Simulated demo trades generated by the bot runner."
+    },
+    "/users/{userId}/presets/{presetId}": {
+      "schema": { "$ref": "#/entities/PositionPreset" },
+      "description": "Saved position size and risk calculator presets."
+    },
+    "/users/{userId}/journalEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "Trading journal logs with R-multiples, setups, sessions, and optional chart URLs."
+    },
+    "/users/{userId}/newsAlerts/{alertId}": {
+      "schema": { "$ref": "#/entities/NewsAlertPref" },
+      "description": "Economic news alert toggles and lead-time preferences."
+    }
+  }
+}

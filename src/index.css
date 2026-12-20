@@ -1,0 +1,308 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Fraunces", Georgia, Cambria, "Times New Roman", serif;
+  --font-sans: "Manrope", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  --app-canvas: #F7F5F0;
+  --app-sidebar: #FFFFFF;
+  --app-surface: #FFFFFF;
+  --app-border: #E5E0D5;
+  --app-accent: #D97706;
+  --aura-1: rgba(245, 158, 11, 0.20);
+  --aura-2: rgba(16, 185, 129, 0.16);
+  --aura-3: rgba(217, 119, 6, 0.12);
+}
+
+[data-theme="obsidian"] {
+  --app-canvas: #0A0A0D;
+  --app-sidebar: #111116;
+  --app-surface: #16161D;
+  --app-border: #282832;
+  --app-accent: #F59E0B;
+  --aura-1: rgba(245, 158, 11, 0.22);
+  --aura-2: rgba(217, 119, 6, 0.14);
+  --aura-3: rgba(120, 113, 108, 0.16);
+}
+
+[data-theme="emerald"] {
+  --app-canvas: #071410;
+  --app-sidebar: #0A1B16;
+  --app-surface: #0F261F;
+  --app-border: #1B3D32;
+  --app-accent: #10B981;
+  --aura-1: rgba(16, 185, 129, 0.26);
+  --aura-2: rgba(245, 158, 11, 0.18);
+  --aura-3: rgba(20, 184, 166, 0.16);
+}
+
+[data-theme="aurum"] {
+  --app-canvas: #0E0B07;
+  --app-sidebar: #16110B;
+  --app-surface: #1E170E;
+  --app-border: #3B2D1B;
+  --app-accent: #EAB308;
+  --aura-1: rgba(234, 179, 8, 0.26);
+  --aura-2: rgba(180, 83, 9, 0.20);
+  --aura-3: rgba(251, 191, 36, 0.12);
+}
+
+[data-theme="plum"] {
+  --app-canvas: #130B14;
+  --app-sidebar: #1A101C;
+  --app-surface: #221625;
+  --app-border: #38233C;
+  --app-accent: #FB923C;
+  --aura-1: rgba(217, 70, 239, 0.18);
+  --aura-2: rgba(251, 146, 60, 0.20);
+  --aura-3: rgba(168, 85, 247, 0.18);
+}
+
+[data-theme="sunset"] {
+  --app-canvas: #160D0B;
+  --app-sidebar: #1F120E;
+  --app-surface: #291813;
+  --app-border: #4A2B21;
+  --app-accent: #F97316;
+  --aura-1: rgba(249, 115, 22, 0.26);
+  --aura-2: rgba(244, 63, 94, 0.18);
+  --aura-3: rgba(245, 158, 11, 0.18);
+}
+
+[data-theme="paper"] {
+  --app-canvas: #F7F5F0;
+  --app-sidebar: #FFFDF9;
+  --app-surface: #FFFFFF;
+  --app-border: #E5E0D5;
+  --app-accent: #B45309;
+  --aura-1: rgba(245, 158, 11, 0.14);
+  --aura-2: rgba(16, 185, 129, 0.11);
+  --aura-3: rgba(217, 119, 6, 0.09);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1 {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
+    text-wrap: balance;
+  }
+
+  h2 {
+    text-wrap: balance;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+    font-optical-sizing: auto;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(168, 162, 158, 0.35);
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(168, 162, 158, 0.55);
+  }
+}
+
+.theme-canvas {
+  background-color: var(--app-canvas);
+  transition: background-color 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.theme-sidebar {
+  background-color: var(--app-sidebar);
+  border-color: var(--app-border);
+  transition: background-color 0.45s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.35s ease;
+}
+
+.theme-surface {
+  background-color: var(--app-surface);
+  border-color: var(--app-border);
+  transition: background-color 0.4s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.35s ease;
+}
+
+/* Live Ambient Theme Backdrop — GPU compositor-only transforms */
+@keyframes aitkenDriftA {
+  0%, 100% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translate3d(7%, 5%, 0) scale(1.12);
+    opacity: 1;
+  }
+}
+
+@keyframes aitkenDriftB {
+  0%, 100% {
+    transform: translate3d(4%, 2%, 0) scale(1.06);
+    opacity: 0.78;
+  }
+  50% {
+    transform: translate3d(-6%, -5%, 0) scale(0.96);
+    opacity: 0.96;
+  }
+}
+
+@keyframes aitkenSwatchFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.live-theme-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.live-theme-orb-a,
+.live-theme-orb-b,
+.live-theme-orb-c {
+  position: absolute;
+  border-radius: 9999px;
+  will-change: transform, opacity;
+  filter: blur(78px);
+}
+
+.live-theme-orb-a {
+  width: 56vw;
+  height: 56vw;
+  max-width: 780px;
+  max-height: 780px;
+  top: -22%;
+  left: -10%;
+  background: radial-gradient(circle, var(--aura-1) 0%, transparent 68%);
+  animation: aitkenDriftA 18s ease-in-out infinite;
+}
+
+.live-theme-orb-b {
+  width: 50vw;
+  height: 50vw;
+  max-width: 700px;
+  max-height: 700px;
+  bottom: -24%;
+  right: -8%;
+  background: radial-gradient(circle, var(--aura-2) 0%, transparent 68%);
+  animation: aitkenDriftB 22s ease-in-out infinite;
+}
+
+.live-theme-orb-c {
+  width: 38vw;
+  height: 38vw;
+  max-width: 520px;
+  max-height: 520px;
+  top: 28%;
+  left: 44%;
+  background: radial-gradient(circle, var(--aura-3) 0%, transparent 70%);
+  animation: aitkenDriftA 26s ease-in-out infinite reverse;
+}
+
+[data-ambient="off"] .live-theme-orb-a,
+[data-ambient="off"] .live-theme-orb-b,
+[data-ambient="off"] .live-theme-orb-c {
+  animation: none;
+}
+
+.live-theme-swatch {
+  background-size: 200% 200%;
+  animation: aitkenSwatchFlow 6s ease infinite;
+}
+
+[data-ambient="off"] .live-theme-swatch {
+  animation: none;
+}
+
+/* Warm, distinct non-blue ambient backdrops per page */
+.page-aura-overview {
+  background-image: radial-gradient(ellipse 68% 40% at 15% -5%, rgba(245, 158, 11, 0.14), transparent 70%);
+}
+.page-aura-bot {
+  background-image: radial-gradient(ellipse 68% 40% at 85% -5%, rgba(16, 185, 129, 0.15), transparent 70%);
+}
+.page-aura-quant {
+  background-image: radial-gradient(ellipse 70% 42% at 50% -8%, rgba(168, 85, 247, 0.14), transparent 72%),
+    radial-gradient(ellipse 40% 35% at 92% 18%, rgba(245, 158, 11, 0.11), transparent 70%);
+}
+.page-aura-calculator {
+  background-image: radial-gradient(ellipse 65% 38% at 20% -5%, rgba(251, 146, 60, 0.14), transparent 70%);
+}
+.page-aura-journal {
+  background-image: radial-gradient(ellipse 65% 38% at 75% -5%, rgba(244, 63, 94, 0.12), transparent 70%);
+}
+.page-aura-sessions {
+  background-image: radial-gradient(ellipse 65% 38% at 30% -5%, rgba(20, 184, 166, 0.15), transparent 70%);
+}
+.page-aura-funding {
+  background-image: radial-gradient(ellipse 68% 40% at 25% -5%, rgba(217, 119, 6, 0.15), transparent 70%),
+    radial-gradient(ellipse 42% 34% at 85% 15%, rgba(16, 185, 129, 0.11), transparent 70%);
+}
+.page-aura-settings {
+  background-image: radial-gradient(ellipse 68% 40% at 65% -6%, rgba(245, 158, 11, 0.13), transparent 70%),
+    radial-gradient(ellipse 44% 36% at 15% 18%, rgba(16, 185, 129, 0.12), transparent 72%);
+}
+
+[data-theme="paper"] .page-aura-overview {
+  background-image: radial-gradient(ellipse 65% 40% at 15% -5%, rgba(245, 158, 11, 0.1), transparent 70%);
+}
+[data-theme="paper"] .page-aura-bot {
+  background-image: radial-gradient(ellipse 65% 40% at 85% -5%, rgba(16, 185, 129, 0.1), transparent 70%);
+}
+[data-theme="paper"] .page-aura-quant {
+  background-image: radial-gradient(ellipse 70% 44% at 50% -8%, rgba(168, 85, 247, 0.08), transparent 72%),
+    radial-gradient(ellipse 40% 35% at 92% 18%, rgba(245, 158, 11, 0.09), transparent 70%);
+}
+[data-theme="paper"] .page-aura-calculator {
+  background-image: radial-gradient(ellipse 60% 38% at 20% -5%, rgba(251, 146, 60, 0.09), transparent 70%);
+}
+[data-theme="paper"] .page-aura-journal {
+  background-image: radial-gradient(ellipse 65% 38% at 75% -5%, rgba(244, 63, 94, 0.08), transparent 70%);
+}
+[data-theme="paper"] .page-aura-sessions {
+  background-image: radial-gradient(ellipse 65% 38% at 30% -5%, rgba(20, 184, 166, 0.1), transparent 70%);
+}
+[data-theme="paper"] .page-aura-funding {
+  background-image: radial-gradient(ellipse 65% 40% at 25% -5%, rgba(217, 119, 6, 0.09), transparent 70%),
+    radial-gradient(ellipse 40% 34% at 85% 15%, rgba(16, 185, 129, 0.08), transparent 70%);
+}
+[data-theme="paper"] .page-aura-settings {
+  background-image: radial-gradient(ellipse 65% 40% at 65% -6%, rgba(217, 119, 6, 0.08), transparent 70%),
+    radial-gradient(ellipse 42% 36% at 15% 18%, rgba(16, 185, 129, 0.07), transparent 72%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
