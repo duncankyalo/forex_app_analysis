@@ -4,7 +4,6 @@ import {
   Check,
   Clock,
   Copy,
-  ExternalLink,
   Minus,
   OctagonX,
   Plus,
@@ -25,7 +24,6 @@ import {
   formatPrice,
 } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
-import { PepperstonePanel } from './PepperstonePanel';
 
 export type TradeDurationId = 'seconds' | 'minutes' | 'hours' | 'weeks' | 'months';
 
@@ -33,7 +31,7 @@ export interface ActiveGuardedTrade {
   id: string;
   pair: ForexPair;
   direction: Direction;
-  brokerName: 'Pepperstone' | 'Exness';
+  brokerName: string;
   durationId: TradeDurationId;
   durationLabel: string;
   lots: number;
@@ -52,7 +50,7 @@ export interface ActiveGuardedTrade {
 export interface ClosedGuardedTradeResult {
   pair: ForexPair;
   direction: Direction;
-  brokerName: 'Pepperstone' | 'Exness';
+  brokerName: string;
   durationLabel: string;
   lots: number;
   entryPrice: number;
@@ -78,10 +76,10 @@ interface BrokerStatusPayload {
 }
 
 interface TradeExecutionDeskProps {
-  accessToken: string | null;
   baseCurrency: AccountCurrency;
   defaultBalance: number;
   signalPair: ForexPair;
+  onSelectPair?: (pair: ForexPair) => void;
   signalAlert: CombinedSignalAlert;
   horizons: HorizonAllocation[];
   nowUtc: Date;
@@ -90,18 +88,16 @@ interface TradeExecutionDeskProps {
 
 const BROKER_OPTIONS = [
   {
-    id: 'Pepperstone' as const,
-    label: 'Pepperstone',
-    license: 'CMA #128',
-    spreadNote: 'Razor ~0.1–0.4 pips (MT5 / cTrader)',
-    url: 'https://pepperstone.com/en-ke/',
+    id: 'Standard' as const,
+    label: 'Standard Account',
+    license: '1:400',
+    spreadNote: 'Standard · $0 comm, spread-only · 1:400',
   },
   {
-    id: 'Exness' as const,
-    label: 'Exness',
-    license: 'CMA #162',
-    spreadNote: 'Raw ~0.0–0.3 pips (Exness Terminal / MT5)',
-    url: 'https://www.exness.com/',
+    id: 'ECN' as const,
+    label: 'ECN / MT5 Desk',
+    license: 'MT5',
+    spreadNote: 'Tight spread · institutional feed',
   },
 ];
 
@@ -219,26 +215,49 @@ function formatRemaining(msLeft: number): string {
   return `${d}d ${h}h`;
 }
 
-function pipValuePerStandardLot(pair: ForexPair): number {
-  if (pair === 'XAU/USD') return 10;
-  if (pair.includes('JPY')) return 7;
-  return 10;
+function pipValuePerStandardLot(pair: ForexPair, spotPrice?: number): number {
+  const spec = PAIR_SPECS[pair];
+  const px = spotPrice && spotPrice > 0 ? spotPrice : spec.referencePrice;
+  if (spec.quote === 'USD') {
+    return spec.pipSize * spec.contractSize; // $10/pip for majors & XAU/USD (0.1 * 100 = $10)
+  }
+  if (spec.quote === 'JPY') {
+    return (spec.pipSize * spec.contractSize) / Math.max(1, px); // live USD/JPY conversion
+  }
+  return (spec.pipSize * spec.contractSize) / Math.max(0.1, px);
+}
+
+function requiredMarginUsd(pair: ForexPair, lots: number, price: number, leverage = 400): number {
+  const spec = PAIR_SPECS[pair];
+  const lev = Math.max(1, leverage);
+  if (spec.base === 'USD') {
+    return (lots * spec.contractSize) / lev;
+  }
+  return (lots * spec.contractSize * Math.max(0.01, price)) / lev;
 }
 
 export function TradeExecutionDesk({
-  accessToken,
   baseCurrency,
   defaultBalance,
   signalPair,
+  onSelectPair,
   signalAlert,
   horizons,
   nowUtc,
   onRecordClosedPaperTrade,
 }: TradeExecutionDeskProps) {
-  const [selectedBroker, setSelectedBroker] = useState<'Pepperstone' | 'Exness'>('Pepperstone');
+  const [selectedBroker, setSelectedBroker] = useState<'Standard' | 'ECN'>('Standard');
   const [selectedDuration, setSelectedDuration] = useState<TradeDurationId>('minutes');
   const [selectedSeconds, setSelectedSeconds] = useState<number>(15 * 60);
   const [orderSide, setOrderSide] = useState<Direction>(signalAlert.action === 'SELL' ? 'SELL' : 'BUY');
+  const [orderType, setOrderType] = useState<'market' | 'pending'>('market');
+  const [pendingPrice, setPendingPrice] = useState<string>('');
+  const [goodTill, setGoodTill] = useState<string>('GTC (Good till cancelled)');
+  const [accountLeverage, setAccountLeverage] = useState<number>(400);
+  const [liveSpreadPips, setLiveSpreadPips] = useState<number>(PAIR_SPECS[signalPair].typicalSpreadPips);
+  const [levelMode, setLevelMode] = useState<'pips' | 'price' | 'amount'>('pips');
+  const [customSlPips, setCustomSlPips] = useState<number | null>(null);
+  const [customTpPips, setCustomTpPips] = useState<number | null>(null);
   const [customLots, setCustomLots] = useState<number>(Math.max(0.01, signalAlert.suggestedLots || 0.1));
   const [copiedTicket, setCopiedTicket] = useState(false);
 
@@ -251,6 +270,7 @@ export function TradeExecutionDesk({
   const [killNotice, setKillNotice] = useState<string>('');
   const [tickNow, setTickNow] = useState<number>(() => Date.now());
   const [brokerStatus, setBrokerStatus] = useState<BrokerStatusPayload | null>(null);
+  const screenshotHoldUntilRef = useRef<number>(0);
 
   const closeCallbackRef = useRef(onRecordClosedPaperTrade);
   closeCallbackRef.current = onRecordClosedPaperTrade;
@@ -296,10 +316,16 @@ export function TradeExecutionDesk({
       matched && matched.suggestedLots > 0
         ? matched.suggestedLots
         : Math.max(0.01, (signalAlert.suggestedLots || 0.1) * scale);
+    if (Date.now() < screenshotHoldUntilRef.current) return;
     setCustomLots(Number(Math.max(0.01, nextLot).toFixed(2)));
+    setLiveSpreadPips(PAIR_SPECS[signalPair].typicalSpreadPips);
+    setCustomSlPips(null);
+    setCustomTpPips(null);
+    setPendingPrice('');
   }, [signalPair, selectedDuration, signalAlert.suggestedLots, horizons]);
 
   useEffect(() => {
+    if (Date.now() < screenshotHoldUntilRef.current) return;
     if (signalAlert.action === 'BUY' || signalAlert.action === 'SELL') {
       setOrderSide(signalAlert.action);
     }
@@ -307,34 +333,80 @@ export function TradeExecutionDesk({
 
   const ticketMetrics = useMemo(() => {
     const spec = PAIR_SPECS[signalPair];
+    const safeSpread = Math.max(0, Number.isFinite(liveSpreadPips) ? liveSpreadPips : spec.typicalSpreadPips);
+    const halfSpreadPrice = (safeSpread * spec.pipSize) / 2;
+    const bidPrice = Number((signalAlert.entryPrice - halfSpreadPrice).toFixed(spec.decimals));
+    const askPrice = Number((signalAlert.entryPrice + halfSpreadPrice).toFixed(spec.decimals));
+    const marketEntry = orderSide === 'BUY' ? askPrice : bidPrice;
+    const parsedPending = Number(pendingPrice);
+    const entryPrice =
+      orderType === 'pending' && Number.isFinite(parsedPending) && parsedPending > 0
+        ? Number(parsedPending.toFixed(spec.decimals))
+        : marketEntry;
+
     const baseSlPips = signalPair === 'XAU/USD' ? 45 : signalPair.includes('JPY') ? 24 : 18;
-    const slPips = Math.max(3, Math.round(baseSlPips * activeDuration.slMult));
-    const tpPips = Math.max(5, Math.round(slPips * activeDuration.rr));
+    const defaultSlPips = Math.max(3, Math.round(baseSlPips * activeDuration.slMult));
+    const defaultTpPips = Math.max(5, Math.round(defaultSlPips * activeDuration.rr));
+    const slPips = Number(Math.max(1, customSlPips ?? defaultSlPips).toFixed(1));
+    const tpPips = Number(Math.max(1, customTpPips ?? defaultTpPips).toFixed(1));
     const slDist = slPips * spec.pipSize;
     const tpDist = tpPips * spec.pipSize;
     const stopLoss = Number(
-      (orderSide === 'SELL' ? signalAlert.entryPrice + slDist : signalAlert.entryPrice - slDist).toFixed(spec.decimals),
+      (orderSide === 'SELL' ? entryPrice + slDist : entryPrice - slDist).toFixed(spec.decimals),
     );
     const takeProfit = Number(
-      (orderSide === 'SELL' ? signalAlert.entryPrice - tpDist : signalAlert.entryPrice + tpDist).toFixed(spec.decimals),
+      (orderSide === 'SELL' ? entryPrice - tpDist : entryPrice + tpDist).toFixed(spec.decimals),
     );
     const maxLossCap = Number(Math.max(1, defaultBalance * (maxLossPct / 100)).toFixed(2));
-    const pipVal = pipValuePerStandardLot(signalPair) * customLots;
+    const pipValPerLot = pipValuePerStandardLot(signalPair, entryPrice);
+    const pipVal = pipValPerLot * customLots;
     const slDollarRisk = Number((slPips * pipVal).toFixed(2));
+    const tpDollarReward = Number((tpPips * pipVal).toFixed(2));
+    const spreadDollarCost = Number((safeSpread * pipVal).toFixed(2));
+    const rrRatio = slPips > 0 ? tpPips / slPips : 0;
     const estRiskPct = defaultBalance > 0 ? (slDollarRisk / defaultBalance) * 100 : 0;
+    const requiredMargin = Number(
+      requiredMarginUsd(signalPair, customLots, entryPrice, accountLeverage).toFixed(2),
+    );
+    const insufficientMargin = requiredMargin > defaultBalance;
     const maxSliderLots = Number(Math.max(0.5, (signalAlert.suggestedLots || 0.1) * 3.5, customLots + 0.1).toFixed(2));
 
     return {
+      bidPrice,
+      askPrice,
+      entryPrice,
+      safeSpread,
       slPips,
       tpPips,
       stopLoss,
       takeProfit,
       maxLossCap,
+      pipValPerLot,
+      pipVal,
       slDollarRisk,
+      tpDollarReward,
+      spreadDollarCost,
+      rrRatio,
       estRiskPct,
+      requiredMargin,
+      insufficientMargin,
       maxSliderLots,
     };
-  }, [signalPair, activeDuration, orderSide, signalAlert, customLots, defaultBalance, maxLossPct]);
+  }, [
+    signalPair,
+    activeDuration,
+    orderSide,
+    orderType,
+    pendingPrice,
+    signalAlert,
+    customLots,
+    customSlPips,
+    customTpPips,
+    liveSpreadPips,
+    accountLeverage,
+    defaultBalance,
+    maxLossPct,
+  ]);
 
   const flashNotice = (msg: string) => {
     setKillNotice(msg);
@@ -355,17 +427,28 @@ export function TradeExecutionDesk({
         const survivors: ActiveGuardedTrade[] = [];
         const closedNow: ClosedGuardedTradeResult[] = [];
 
+        // Compute ONE synchronized simulated market price per pair per tick
+        // so trades on the same pair always share the exact same live quote.
+        const nextPriceByPair = new Map<ForexPair, number>();
         for (const t of prev) {
+          if (nextPriceByPair.has(t.pair)) continue;
           const spec = PAIR_SPECS[t.pair];
-          const pipVal = pipValuePerStandardLot(t.pair) * t.lots;
-          // Small paper micro-drift around entry so user can observe SL, TP, and Max-Loss Kill live
-          const driftPips = (Math.random() - 0.505) * (t.durationId === 'seconds' ? 1.8 : 1.1);
-          const nextPrice = Number(
+          const hasFastWindow = prev.some((o) => o.pair === t.pair && o.durationId === 'seconds');
+          const driftPips = (Math.random() - 0.505) * (hasFastWindow ? 1.8 : 1.1);
+          const next = Number(
             Math.max(spec.pipSize * 10, t.currentPrice + driftPips * spec.pipSize).toFixed(spec.decimals),
           );
+          nextPriceByPair.set(t.pair, next);
+        }
+
+        for (const t of prev) {
+          const spec = PAIR_SPECS[t.pair];
+          const nextPrice = nextPriceByPair.get(t.pair) ?? t.currentPrice;
+          const pipVal = pipValuePerStandardLot(t.pair, nextPrice) * t.lots;
+          const spreadPenalty = spec.typicalSpreadPips * pipVal;
           const signedPips =
             ((nextPrice - t.entryPrice) / spec.pipSize) * (t.direction === 'BUY' ? 1 : -1);
-          const floatingPnl = Number((signedPips * pipVal).toFixed(2));
+          const floatingPnl = Number((signedPips * pipVal - spreadPenalty).toFixed(2));
           const initialRisk = Math.max(
             1,
             Math.abs((t.entryPrice - t.stopLoss) / spec.pipSize) * pipVal,
@@ -434,20 +517,44 @@ export function TradeExecutionDesk({
     return () => window.clearInterval(interval);
   }, [openTrades.length, signalAlert.newsPaused, signalPair]);
 
+  const handleLoadScreenshotSetup = () => {
+    screenshotHoldUntilRef.current = Date.now() + 900;
+    onSelectPair?.('XAU/USD');
+    setSelectedBroker('Standard');
+    setOrderSide('BUY');
+    setOrderType('pending');
+    setPendingPrice('3637.34');
+    setGoodTill('GTC (Good till cancelled)');
+    setAccountLeverage(400);
+    setLiveSpreadPips(10.1);
+    setCustomLots(0.01);
+    setLevelMode('pips');
+    setCustomSlPips(154.9);
+    setCustomTpPips(181.9);
+    flashNotice(
+      'Loaded Standard XAUUSD preset: 0.01 lot BUY Stop @ 3,637.34 · 10.1p spread · SL 154.9p (-$15.49) · TP 181.9p (+$18.19) · 1:400 margin $9.09.',
+    );
+  };
+
   const handleOpenGuardedTrade = (side: Direction) => {
     const now = Date.now();
     const spec = PAIR_SPECS[signalPair];
+    const existingSamePair = openTrades.find((t) => t.pair === signalPair);
+    const entryPrice = existingSamePair ? existingSamePair.currentPrice : ticketMetrics.entryPrice;
     const slDist = ticketMetrics.slPips * spec.pipSize;
     const tpDist = ticketMetrics.tpPips * spec.pipSize;
     const stopLoss = Number(
-      (side === 'SELL' ? signalAlert.entryPrice + slDist : signalAlert.entryPrice - slDist).toFixed(spec.decimals),
+      (side === 'SELL' ? entryPrice + slDist : entryPrice - slDist).toFixed(spec.decimals),
     );
     const takeProfit = Number(
-      (side === 'SELL' ? signalAlert.entryPrice - tpDist : signalAlert.entryPrice + tpDist).toFixed(spec.decimals),
+      (side === 'SELL' ? entryPrice - tpDist : entryPrice + tpDist).toFixed(spec.decimals),
     );
     const chosenStep =
       activeDuration.stepOptions.find((s) => s.seconds === selectedSeconds)?.label ??
       activeDuration.code;
+    const initialSpreadCost = -Number(
+      (ticketMetrics.safeSpread * pipValuePerStandardLot(signalPair, entryPrice) * customLots).toFixed(2),
+    );
     const trade: ActiveGuardedTrade = {
       id: `guard-${now}-${Math.random().toString(36).slice(2, 7)}`,
       pair: signalPair,
@@ -456,8 +563,8 @@ export function TradeExecutionDesk({
       durationId: selectedDuration,
       durationLabel: `${activeDuration.label} (${chosenStep})`,
       lots: customLots,
-      entryPrice: signalAlert.entryPrice,
-      currentPrice: signalAlert.entryPrice,
+      entryPrice,
+      currentPrice: entryPrice,
       stopLoss,
       takeProfit,
       maxLossCap: ticketMetrics.maxLossCap,
@@ -465,12 +572,12 @@ export function TradeExecutionDesk({
       autoKillOnNews,
       openedAtMs: now,
       expiresAtMs: now + selectedSeconds * 1000,
-      floatingPnl: 0,
+      floatingPnl: initialSpreadCost,
     };
     setOpenTrades((prev) => [trade, ...prev.slice(0, 9)]);
     setTickNow(now);
     flashNotice(
-      `Opened paper ${side} ${signalPair} (${chosenStep}) with kill guard at -${formatMoney(ticketMetrics.maxLossCap, baseCurrency)}`,
+      `Opened paper ${side} ${signalPair} (${chosenStep}, entry spread ${formatMoney(initialSpreadCost, baseCurrency, true)}) with kill guard at -${formatMoney(ticketMetrics.maxLossCap, baseCurrency)}`,
     );
   };
 
@@ -540,11 +647,13 @@ export function TradeExecutionDesk({
   const handleCopyTicket = async () => {
     const text = [
       `${activeBroker.label} Protected Order Ticket (Aitken Trade)`,
-      `Pair: ${signalPair} | Action: ${orderSide}`,
+      `Pair: ${signalPair} | Order: ${orderSide} ${orderType === 'pending' ? 'LIMIT/STOP' : 'MARKET'} | Good till: ${orderType === 'pending' ? goodTill : 'Immediate'}`,
       `Duration: ${activeDuration.label} (${chosenStepLabel}) | Time: ${nowUtc.toISOString().slice(0, 16).replace('T', ' ')} UTC`,
-      `Lots: ${customLots.toFixed(2)} | Entry Ref: ${formatPrice(signalAlert.entryPrice, signalPair)}`,
-      `Hard Stop Loss: ${formatPrice(ticketMetrics.stopLoss, signalPair)} (${ticketMetrics.slPips} pips)`,
-      `Take Profit: ${formatPrice(ticketMetrics.takeProfit, signalPair)} (${ticketMetrics.tpPips} pips)`,
+      `Lots: ${customLots.toFixed(2)} | Entry: ${formatPrice(ticketMetrics.entryPrice, signalPair)} | Spread: ${ticketMetrics.safeSpread.toFixed(1)}p (-$${ticketMetrics.spreadDollarCost.toFixed(2)})`,
+      `Margin Required (1:${accountLeverage}): $${ticketMetrics.requiredMargin.toFixed(2)} | Pip value: $${ticketMetrics.pipVal.toFixed(2)}/pip`,
+      `Stop Loss: ${formatPrice(ticketMetrics.stopLoss, signalPair)} (${ticketMetrics.slPips.toFixed(1)} pips / -${formatMoney(ticketMetrics.slDollarRisk, baseCurrency)})`,
+      `Take Profit: ${formatPrice(ticketMetrics.takeProfit, signalPair)} (${ticketMetrics.tpPips.toFixed(1)} pips / +${formatMoney(ticketMetrics.tpDollarReward, baseCurrency)})`,
+      `Risk:Reward = 1:${ticketMetrics.rrRatio.toFixed(1)}`,
       `Kill Rule: Close manually if loss hits -${formatMoney(ticketMetrics.maxLossCap, baseCurrency)} (${maxLossPct.toFixed(1)}%)${autoKillOnTimer ? ` OR after ${chosenStepLabel}` : ''}${autoKillOnNews ? ' OR before high-impact news' : ''}`,
     ].join('\n');
     try {
@@ -590,6 +699,13 @@ export function TradeExecutionDesk({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={handleLoadScreenshotSetup}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 whitespace-nowrap"
+          >
+            <span>Load XAUUSD Screenshot</span>
+          </button>
+          <button
+            type="button"
             onClick={() => void handleCopyTicket()}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:opacity-90 whitespace-nowrap"
           >
@@ -598,17 +714,119 @@ export function TradeExecutionDesk({
             ) : (
               <Copy className="w-3.5 h-3.5 text-amber-500" />
             )}
-            <span>{copiedTicket ? 'Ticket Copied' : 'Copy Protected Ticket'}</span>
+            <span>{copiedTicket ? 'Ticket Copied' : 'Copy Real Ticket'}</span>
           </button>
-          <a
-            href={activeBroker.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-md bg-stone-900 dark:bg-white/10 text-white hover:opacity-90 whitespace-nowrap"
-          >
-            <span>Open {activeBroker.label}</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+        </div>
+      </div>
+
+      {/* Standard Account Live Bid / Ask / Spread & Order Type */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-3 border-t border-stone-200 dark:border-white/10 text-xs">
+        <div className="lg:col-span-5 grid grid-cols-3 rounded-md border border-stone-200 dark:border-white/10 overflow-hidden bg-white dark:bg-black/35">
+          <div className="px-2.5 py-2 border-r border-stone-200 dark:border-white/10">
+            <div className="text-[10px] text-rose-600 dark:text-rose-400 font-medium">Sell (Bid)</div>
+            <div className="font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 mt-0.5">
+              {formatPrice(ticketMetrics.bidPrice, signalPair)}
+            </div>
+          </div>
+          <div className="px-2 py-2 flex flex-col items-center justify-center border-r border-stone-200 dark:border-white/10 bg-stone-100/70 dark:bg-white/[0.03]">
+            <label htmlFor="live-spread-pips" className="text-[9px] text-stone-500 uppercase tracking-wide">
+              Spread (p)
+            </label>
+            <input
+              id="live-spread-pips"
+              type="number"
+              min={0}
+              max={100}
+              step={0.1}
+              value={liveSpreadPips}
+              onChange={(e) => setLiveSpreadPips(Math.max(0, Number(e.target.value) || 0))}
+              className="w-16 text-center font-mono text-xs font-bold tabular-nums bg-transparent text-amber-600 dark:text-amber-400 focus:outline-none"
+            />
+          </div>
+          <div className="px-2.5 py-2 text-right">
+            <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">Buy (Ask)</div>
+            <div className="font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 mt-0.5">
+              {formatPrice(ticketMetrics.askPrice, signalPair)}
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-4 flex flex-col justify-center gap-1.5">
+          <div className="inline-flex rounded-md border border-stone-300 dark:border-white/15 bg-stone-200/70 dark:bg-black/35 p-0.5 w-full">
+            <button
+              type="button"
+              onClick={() => setOrderType('market')}
+              className={`flex-1 py-1.5 rounded text-[11px] font-semibold transition-colors ${
+                orderType === 'market'
+                  ? 'bg-stone-900 text-white dark:bg-white dark:text-stone-900'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              Market order
+            </button>
+            <button
+              type="button"
+              onClick={() => setOrderType('pending')}
+              className={`flex-1 py-1.5 rounded text-[11px] font-semibold transition-colors ${
+                orderType === 'pending'
+                  ? 'bg-stone-900 text-white dark:bg-white dark:text-stone-900'
+                  : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              Limit / Stop order
+            </button>
+          </div>
+          {orderType === 'pending' && (
+            <div className="flex items-center gap-2 text-[11px]">
+              <input
+                type="number"
+                step={PAIR_SPECS[signalPair].pipSize}
+                placeholder={String(ticketMetrics.entryPrice)}
+                value={pendingPrice}
+                onChange={(e) => setPendingPrice(e.target.value)}
+                aria-label="Pending entry trigger price"
+                className="w-28 px-2 py-1 rounded border border-stone-300 dark:border-white/15 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+              <span className="text-[10px] text-stone-500 truncate">{goodTill}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-3 rounded-md border border-stone-200 dark:border-white/10 bg-white dark:bg-black/35 px-3 py-2 flex flex-col justify-center">
+          <div className="flex items-center justify-between text-[10px] text-stone-500">
+            <span>Margin (1:{accountLeverage})</span>
+            <select
+              aria-label="Account leverage"
+              value={accountLeverage}
+              onChange={(e) => setAccountLeverage(Number(e.target.value) || 400)}
+              className="bg-transparent font-mono text-stone-700 dark:text-stone-300 focus:outline-none"
+            >
+              <option value={50}>1:50</option>
+              <option value={100}>1:100</option>
+              <option value={200}>1:200</option>
+              <option value={400}>1:400</option>
+              <option value={500}>1:500</option>
+            </select>
+          </div>
+          <div className="flex items-baseline justify-between gap-2 mt-0.5">
+            <span
+              className={`font-mono font-bold tabular-nums text-sm ${
+                ticketMetrics.insufficientMargin
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-stone-900 dark:text-stone-100'
+              }`}
+            >
+              ${ticketMetrics.requiredMargin.toFixed(2)}
+            </span>
+            <span className="text-[10px] font-mono text-stone-500">
+              Spread -${ticketMetrics.spreadDollarCost.toFixed(2)}
+            </span>
+          </div>
+          {ticketMetrics.insufficientMargin && (
+            <div className="text-[10px] font-medium text-rose-600 dark:text-rose-400 mt-0.5">
+              Not enough margin — reduce lots or add funds
+            </div>
+          )}
         </div>
       </div>
 
@@ -675,30 +893,40 @@ export function TradeExecutionDesk({
         {/* Lot Size & Side */}
         <div className="lg:col-span-6 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <div className="flex items-center gap-1.5">
-              <span className="font-semibold text-stone-700 dark:text-stone-200">3. Side &amp; Lot Size:</span>
-              <button
-                type="button"
-                onClick={() => setOrderSide('BUY')}
-                className={`px-2 py-0.5 rounded font-semibold ${
-                  orderSide === 'BUY'
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-stone-200 dark:bg-white/10 text-stone-600 dark:text-stone-300'
-                }`}
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-stone-700 dark:text-stone-200">3. Trade Side &amp; Lots:</span>
+              <div
+                role="tablist"
+                aria-label="Select trade direction"
+                className="inline-flex rounded-md border border-stone-300 dark:border-white/15 bg-stone-200/70 dark:bg-black/35 p-0.5"
               >
-                BUY
-              </button>
-              <button
-                type="button"
-                onClick={() => setOrderSide('SELL')}
-                className={`px-2 py-0.5 rounded font-semibold ${
-                  orderSide === 'SELL'
-                    ? 'bg-rose-600 text-white'
-                    : 'bg-stone-200 dark:bg-white/10 text-stone-600 dark:text-stone-300'
-                }`}
-              >
-                SELL
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={orderSide === 'BUY'}
+                  onClick={() => setOrderSide('BUY')}
+                  className={`px-3.5 py-1 rounded text-xs font-semibold transition-colors ${
+                    orderSide === 'BUY'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
+                  }`}
+                >
+                  BUY
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={orderSide === 'SELL'}
+                  onClick={() => setOrderSide('SELL')}
+                  className={`px-3.5 py-1 rounded text-xs font-semibold transition-colors ${
+                    orderSide === 'SELL'
+                      ? 'bg-rose-600 text-white shadow-sm'
+                      : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
+                  }`}
+                >
+                  SELL
+                </button>
+              </div>
             </div>
             <span
               className={`font-mono tabular-nums font-medium ${
@@ -743,20 +971,17 @@ export function TradeExecutionDesk({
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 pt-1">
+          <div className="pt-1">
             <button
               type="button"
-              onClick={() => handleOpenGuardedTrade('BUY')}
-              className="py-2.5 px-3 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+              onClick={() => handleOpenGuardedTrade(orderSide)}
+              className={`w-full py-2.5 px-4 rounded-md text-white text-xs font-semibold transition-colors whitespace-nowrap ${
+                orderSide === 'BUY'
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-rose-600 hover:bg-rose-500'
+              }`}
             >
-              Start Paper BUY ({chosenStepLabel})
-            </button>
-            <button
-              type="button"
-              onClick={() => handleOpenGuardedTrade('SELL')}
-              className="py-2.5 px-3 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold transition-colors whitespace-nowrap"
-            >
-              Start Paper SELL ({chosenStepLabel})
+              Execute Paper {orderSide} · {customLots.toFixed(2)} lots ({chosenStepLabel})
             </button>
           </div>
         </div>
@@ -818,6 +1043,148 @@ export function TradeExecutionDesk({
         </div>
       </div>
 
+      {/* Standard Account SL / TP Translation (Pips / Price / Amount) */}
+      <div className="rounded-md border border-stone-200 dark:border-white/10 bg-white/80 dark:bg-black/30 p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span className="font-semibold text-stone-800 dark:text-stone-100">
+            Stop Loss &amp; Take Profit ({activeBroker.label})
+          </span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono font-semibold text-teal-700 dark:text-teal-300">
+              R:R 1:{ticketMetrics.rrRatio.toFixed(1)}
+            </span>
+            <div className="inline-flex rounded border border-stone-300 dark:border-white/15 bg-stone-100 dark:bg-black/40 p-0.5 text-[10px]">
+              {(['pips', 'price', 'amount'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setLevelMode(m)}
+                  className={`px-2 py-0.5 rounded font-semibold capitalize transition-colors ${
+                    levelMode === m
+                      ? 'bg-stone-900 text-white dark:bg-white dark:text-stone-900'
+                      : 'text-stone-600 dark:text-stone-300'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          {/* Stop Loss Control */}
+          <div className="rounded border border-rose-500/25 bg-rose-500/[0.04] p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">Stop Loss</span>
+              <span className="font-mono text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                -{formatMoney(ticketMetrics.slDollarRisk, baseCurrency)}
+              </span>
+            </div>
+            {levelMode === 'pips' && (
+              <input
+                type="number"
+                step={0.1}
+                min={1}
+                aria-label="Stop loss pips"
+                value={ticketMetrics.slPips}
+                onChange={(e) => setCustomSlPips(Math.max(1, Number(e.target.value) || 1))}
+                className="w-full px-2 py-1.5 rounded border border-rose-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+            )}
+            {levelMode === 'price' && (
+              <input
+                type="number"
+                step={PAIR_SPECS[signalPair].pipSize}
+                aria-label="Stop loss price"
+                value={ticketMetrics.stopLoss}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (!Number.isFinite(val) || val <= 0) return;
+                  const distPips = Math.abs(ticketMetrics.entryPrice - val) / PAIR_SPECS[signalPair].pipSize;
+                  setCustomSlPips(Math.max(1, Number(distPips.toFixed(1))));
+                }}
+                className="w-full px-2 py-1.5 rounded border border-rose-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+            )}
+            {levelMode === 'amount' && (
+              <input
+                type="number"
+                step={0.5}
+                min={0.1}
+                aria-label="Stop loss amount"
+                value={ticketMetrics.slDollarRisk}
+                onChange={(e) => {
+                  const amt = Math.max(0.1, Number(e.target.value) || 0.1);
+                  const pips = amt / Math.max(0.001, ticketMetrics.pipVal);
+                  setCustomSlPips(Math.max(1, Number(pips.toFixed(1))));
+                }}
+                className="w-full px-2 py-1.5 rounded border border-rose-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+            )}
+            <div className="flex items-center justify-between text-[10px] font-mono text-stone-500 dark:text-stone-400">
+              <span>{ticketMetrics.slPips.toFixed(1)} pips</span>
+              <span>Price {formatPrice(ticketMetrics.stopLoss, signalPair)}</span>
+            </div>
+          </div>
+
+          {/* Take Profit Control */}
+          <div className="rounded border border-emerald-500/25 bg-emerald-500/[0.04] p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">Take Profit</span>
+              <span className="font-mono text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
+                +{formatMoney(ticketMetrics.tpDollarReward, baseCurrency)}
+              </span>
+            </div>
+            {levelMode === 'pips' && (
+              <input
+                type="number"
+                step={0.1}
+                min={1}
+                aria-label="Take profit pips"
+                value={ticketMetrics.tpPips}
+                onChange={(e) => setCustomTpPips(Math.max(1, Number(e.target.value) || 1))}
+                className="w-full px-2 py-1.5 rounded border border-emerald-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+            )}
+            {levelMode === 'price' && (
+              <input
+                type="number"
+                step={PAIR_SPECS[signalPair].pipSize}
+                aria-label="Take profit price"
+                value={ticketMetrics.takeProfit}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (!Number.isFinite(val) || val <= 0) return;
+                  const distPips = Math.abs(val - ticketMetrics.entryPrice) / PAIR_SPECS[signalPair].pipSize;
+                  setCustomTpPips(Math.max(1, Number(distPips.toFixed(1))));
+                }}
+                className="w-full px-2 py-1.5 rounded border border-emerald-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+            )}
+            {levelMode === 'amount' && (
+              <input
+                type="number"
+                step={0.5}
+                min={0.1}
+                aria-label="Take profit amount"
+                value={ticketMetrics.tpDollarReward}
+                onChange={(e) => {
+                  const amt = Math.max(0.1, Number(e.target.value) || 0.1);
+                  const pips = amt / Math.max(0.001, ticketMetrics.pipVal);
+                  setCustomTpPips(Math.max(1, Number(pips.toFixed(1))));
+                }}
+                className="w-full px-2 py-1.5 rounded border border-emerald-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
+              />
+            )}
+            <div className="flex items-center justify-between text-[10px] font-mono text-stone-500 dark:text-stone-400">
+              <span>{ticketMetrics.tpPips.toFixed(1)} pips</span>
+              <span>Price {formatPrice(ticketMetrics.takeProfit, signalPair)}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* Key levels strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 pt-3 border-t border-stone-200 dark:border-white/10 text-xs">
         <div>
@@ -827,21 +1194,21 @@ export function TradeExecutionDesk({
           </div>
         </div>
         <div>
-          <div className="text-stone-500">Entry Ref</div>
+          <div className="text-stone-500">Entry ({orderType === 'pending' ? 'Stop/Limit' : 'Market'})</div>
           <div className="font-mono tabular-nums text-stone-800 dark:text-stone-200 mt-0.5">
-            {formatPrice(signalAlert.entryPrice, signalAlert.pair)}
+            {formatPrice(ticketMetrics.entryPrice, signalAlert.pair)}
           </div>
         </div>
         <div>
-          <div className="text-stone-500">Stop Loss ({ticketMetrics.slPips}p)</div>
-          <div className="font-mono tabular-nums text-rose-600 dark:text-rose-400 mt-0.5">
-            {formatPrice(ticketMetrics.stopLoss, signalAlert.pair)}
+          <div className="text-stone-500">Pip Value</div>
+          <div className="font-mono tabular-nums text-stone-800 dark:text-stone-200 mt-0.5">
+            ${ticketMetrics.pipVal.toFixed(2)}/p
           </div>
         </div>
         <div>
-          <div className="text-stone-500">Take Profit ({ticketMetrics.tpPips}p)</div>
-          <div className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5">
-            {formatPrice(ticketMetrics.takeProfit, signalAlert.pair)}
+          <div className="text-stone-500">Spread Drag</div>
+          <div className="font-mono tabular-nums text-amber-600 dark:text-amber-400 mt-0.5">
+            {ticketMetrics.safeSpread.toFixed(1)}p (-${ticketMetrics.spreadDollarCost.toFixed(2)})
           </div>
         </div>
         <div>
@@ -886,7 +1253,7 @@ export function TradeExecutionDesk({
 
         {openTrades.length === 0 ? (
           <p className="text-xs text-stone-500 dark:text-stone-400">
-            No active paper positions right now. Pick a window above (<strong>Seconds</strong>, <strong>Minutes</strong>, <strong>Hours</strong>, <strong>Weeks</strong>, or <strong>Months</strong>) and tap <strong>Start Paper BUY/SELL</strong> to watch the live countdown, paper P&amp;L, and automatic loss-prevention kill switch.
+            No active paper positions right now. Pick a window above (<strong>Seconds</strong>, <strong>Minutes</strong>, <strong>Hours</strong>, <strong>Weeks</strong>, or <strong>Months</strong>), toggle <strong>BUY</strong> or <strong>SELL</strong>, and tap <strong>Execute Paper {orderSide}</strong> to watch the live countdown, paper P&amp;L, and automatic loss-prevention kill switch.
           </p>
         ) : (
           <div className="space-y-2">
@@ -972,15 +1339,6 @@ export function TradeExecutionDesk({
           </div>
         )}
       </div>
-
-      <PepperstonePanel
-        accessToken={accessToken}
-        signalPair={signalPair}
-        orderSide={orderSide}
-        lots={customLots}
-        slPips={ticketMetrics.slPips}
-        tpPips={ticketMetrics.tpPips}
-      />
     </div>
   );
 }

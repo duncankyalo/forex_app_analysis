@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Area,
+  AreaChart,
   Bar,
+  Cell,
   ComposedChart,
   CartesianGrid,
   Line,
+  ReferenceArea,
   ReferenceDot,
   ReferenceLine,
   ResponsiveContainer,
@@ -22,23 +25,37 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { AccountCurrency, ForexPair, PaperTrade } from '../types/trading';
-import { formatMoney, formatPrice } from '../lib/forexMath';
+import { PAIR_SPECS, formatMoney, formatPrice } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import {
   type LiveScalpPayload,
   type ScalpInterval,
   fetchLiveScalpData,
 } from '../lib/liveMarket';
-import { computeScalpSignal } from '../lib/scalpEngine';
+import { type ScalpSignalResult, computeScalpSignal } from '../lib/scalpEngine';
 import {
   type MultiPairDataset,
   generateQuantDataset,
   runFourierDecomposition,
   runKurtosisQualityControl,
 } from '../lib/quantEngine';
+import { type BasicOhlc, computeChartModelSeries } from '../lib/chartModelSeries';
+import { EntryShieldPanel } from './EntryShieldPanel';
 
 type ChartStyle = 'candles' | 'line' | 'area';
-type ChartInterval = ScalpInterval | '1h';
+type SubChartTab = 'macd_rsi' | 'hmm' | 'garch' | 'ofi';
+
+const MATRIX_INTERVALS: ScalpInterval[] = ['5m', '15m', '1h', '4h', '1d', '1wk'];
+const ALL_INTERVALS: { id: ScalpInterval; label: string }[] = [
+  { id: '1m', label: '1m' },
+  { id: '5m', label: '5m' },
+  { id: '15m', label: '15m' },
+  { id: '1h', label: '1h' },
+  { id: '4h', label: '4h' },
+  { id: '1d', label: '1D' },
+  { id: '1wk', label: '1W' },
+  { id: '1mo', label: '1M' },
+];
 
 interface MarketModelChartProps {
   signalPair: ForexPair;
@@ -62,6 +79,18 @@ interface ChartRow {
   emaFast: number;
   emaSlow: number;
   fourier: number;
+  bbUpper: number;
+  bbMid: number;
+  bbLower: number;
+  macdHist: number;
+  rsi7: number;
+  hmmBull: number;
+  hmmChop: number;
+  hmmBear: number;
+  hmmRegime: 'BULL' | 'BEAR' | 'CHOP';
+  garchVolBps: number;
+  ofiFlow: number;
+  ofiCumDelta: number;
   isOutlier: boolean;
 }
 
@@ -128,89 +157,116 @@ export function MarketModelChart({
   isBotRunning,
 }: MarketModelChartProps) {
   const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
-  const [interval, setInterval] = useState<ChartInterval>('1m');
+  const [interval, setInterval] = useState<ScalpInterval>('15m');
   const [showEma, setShowEma] = useState(true);
   const [showFourier, setShowFourier] = useState(true);
+  const [showBands, setShowBands] = useState(true);
+  const [showPivots, setShowPivots] = useState(true);
+  const [showRegimes, setShowRegimes] = useState(true);
   const [showOutliers, setShowOutliers] = useState(true);
   const [showLevels, setShowLevels] = useState(true);
   const [showTrades, setShowTrades] = useState(true);
+  const [subChartTab, setSubChartTab] = useState<SubChartTab>('macd_rsi');
 
-  const [scalpData, setScalpData] = useState<LiveScalpPayload | null>(null);
-  const [scalpLoading, setScalpLoading] = useState(false);
-  const [scalpError, setScalpError] = useState('');
+  const [tfPayloads, setTfPayloads] = useState<Partial<Record<ScalpInterval, LiveScalpPayload>>>({});
+  const [tfLoading, setTfLoading] = useState(false);
+  const [tfError, setTfError] = useState('');
 
-  const isScalpMode = interval !== '1h';
-
-  const loadScalpFeed = useCallback(async (pair: ForexPair, iv: ScalpInterval, silent = false) => {
-    if (!silent) setScalpLoading(true);
-    setScalpError('');
+  const loadInterval = useCallback(async (pair: ForexPair, iv: ScalpInterval, silent = false) => {
+    if (!silent) setTfLoading(true);
+    if (!silent) setTfError('');
     try {
       const payload = await fetchLiveScalpData(pair, iv);
-      setScalpData(payload);
+      setTfPayloads((prev) => ({ ...prev, [iv]: payload }));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to load short-interval bars.';
-      if (!silent) setScalpError(msg);
+      if (!silent) {
+        setTfError(err instanceof Error ? err.message : 'Unable to load timeframe candles.');
+      }
     } finally {
-      if (!silent) setScalpLoading(false);
+      if (!silent) setTfLoading(false);
     }
   }, []);
 
+  // Load 5m, 15m, 1h, 4h predictions together whenever the selected pair changes
   useEffect(() => {
-    if (!isScalpMode) return;
     let active = true;
-    const iv = interval;
-    void fetchLiveScalpData(signalPair, iv)
-      .then((payload) => {
-        if (active) {
-          setScalpData(payload);
-          setScalpError('');
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setScalpError(err instanceof Error ? err.message : 'Unable to load short-interval bars.');
-        }
-      })
-      .finally(() => {
-        if (active) setScalpLoading(false);
-      });
-    setScalpLoading(true);
+    setTfPayloads({});
+    setTfError('');
+    setTfLoading(true);
 
-    const timer = window.setInterval(() => {
-      if (document.hidden || !active) return;
-      void fetchLiveScalpData(signalPair, iv)
-        .then((payload) => {
-          if (active) setScalpData(payload);
+    const targets: ScalpInterval[] = Array.from(new Set([...MATRIX_INTERVALS, interval]));
+    void Promise.allSettled(
+      targets.map((iv) => fetchLiveScalpData(signalPair, iv).then((p) => ({ iv, p }))),
+    ).then((results) => {
+      if (!active) return;
+      const nextMap: Partial<Record<ScalpInterval, LiveScalpPayload>> = {};
+      let firstErr = '';
+      for (const r of results) {
+        if (r.status === 'fulfilled') nextMap[r.value.iv] = r.value.p;
+        else if (!firstErr) firstErr = r.reason instanceof Error ? r.reason.message : 'Feed unavailable';
+      }
+      setTfPayloads(nextMap);
+      if (Object.keys(nextMap).length === 0 && firstErr) setTfError(firstErr);
+      setTfLoading(false);
+    });
+
+    return () => {
+      active = false;
+    };
+    // Only refetch full matrix on pair change; individual interval changes use cache or fetch below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signalPair]);
+
+  // Fetch active interval if user picks 1m (not in default 4-card matrix) and auto-refresh fast feeds
+  useEffect(() => {
+    let active = true;
+    if (!tfPayloads[interval] || tfPayloads[interval]?.pair !== signalPair) {
+      void fetchLiveScalpData(signalPair, interval)
+        .then((p) => {
+          if (active) setTfPayloads((prev) => ({ ...prev, [interval]: p }));
         })
         .catch(() => {
-          // keep showing last valid candles during brief hiccups
+          // handled gracefully by fallback
         });
-    }, 15_000);
+    }
+    const refreshMs = interval === '1m' || interval === '5m' ? 15_000 : 45_000;
+    const timer = window.setInterval(() => {
+      if (document.hidden || !active) return;
+      void fetchLiveScalpData(signalPair, interval)
+        .then((p) => {
+          if (active) setTfPayloads((prev) => ({ ...prev, [interval]: p }));
+        })
+        .catch(() => {
+          // keep last valid bars
+        });
+    }, refreshMs);
 
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [isScalpMode, interval, signalPair]);
+  }, [signalPair, interval]);
 
-  const activeScalpPayload =
-    isScalpMode && scalpData && scalpData.pair === signalPair && scalpData.interval === interval
-      ? scalpData
-      : null;
+  // Compute categorized 8-model predictions across 5m / 15m / 1h / 4h (plus active if 1m)
+  const matrixSignals = useMemo(() => {
+    const out: Partial<Record<ScalpInterval, ScalpSignalResult>> = {};
+    for (const { id } of ALL_INTERVALS) {
+      const payload = tfPayloads[id];
+      if (payload && payload.pair === signalPair && payload.bars.length >= 25) {
+        const res = computeScalpSignal(signalPair, id, payload.bars, payload.marketClosed);
+        if (res) out[id] = res;
+      }
+    }
+    return out;
+  }, [tfPayloads, signalPair]);
 
-  const scalpSignal = useMemo(() => {
-    if (!activeScalpPayload) return null;
-    return computeScalpSignal(
-      signalPair,
-      activeScalpPayload.interval,
-      activeScalpPayload.bars,
-      activeScalpPayload.marketClosed,
-    );
-  }, [activeScalpPayload, signalPair]);
+  const activePayload =
+    tfPayloads[interval]?.pair === signalPair ? tfPayloads[interval] ?? null : null;
+  const activeSignal = matrixSignals[interval] ?? null;
 
-  const activeEntry = scalpSignal ? scalpSignal.entryPrice : signalAlert.entryPrice;
-  const activeStopLoss = scalpSignal ? scalpSignal.stopLoss : stopLoss;
-  const activeTakeProfit = scalpSignal ? scalpSignal.takeProfit : takeProfit;
+  const activeEntry = activeSignal ? activeSignal.entryPrice : signalAlert.entryPrice;
+  const activeStopLoss = activeSignal ? activeSignal.stopLoss : stopLoss;
+  const activeTakeProfit = activeSignal ? activeSignal.takeProfit : takeProfit;
 
   const chartData = useMemo(() => {
     let allPrices: number[];
@@ -220,10 +276,10 @@ export function MarketModelChart({
     let usingLive: boolean;
     let hasRealOhlc: boolean;
 
-    if (activeScalpPayload && activeScalpPayload.bars.length >= 25) {
-      allPrices = activeScalpPayload.bars.map((b) => b.c);
-      allOhlc = activeScalpPayload.bars;
-      allLabels = activeScalpPayload.bars.map((b) => b.label);
+    if (activePayload && activePayload.bars.length >= 25) {
+      allPrices = activePayload.bars.map((b) => b.c);
+      allOhlc = activePayload.bars;
+      allLabels = activePayload.bars.map((b) => b.label);
       allReturns = [];
       for (let i = 1; i < allPrices.length; i++) {
         allReturns.push(allPrices[i - 1] > 0 ? Math.log(allPrices[i] / allPrices[i - 1]) : 0);
@@ -240,8 +296,9 @@ export function MarketModelChart({
       allLabels = ds.labels ?? [];
     }
 
-    const fastPeriod = isScalpMode && activeScalpPayload ? 5 : 9;
-    const slowPeriod = isScalpMode && activeScalpPayload ? 13 : 21;
+    const isHigherTf = interval === '1h' || interval === '4h' || interval === '1d' || interval === '1wk' || interval === '1mo';
+    const fastPeriod = isHigherTf ? 9 : 5;
+    const slowPeriod = isHigherTf ? 21 : 13;
     const emaFastArr = computeEma(allPrices, fastPeriod);
     const emaSlowArr = computeEma(allPrices, slowPeriod);
 
@@ -256,59 +313,95 @@ export function MarketModelChart({
       }
     });
 
+    const fullOhlc: BasicOhlc[] = allPrices.map((close, i) => {
+      const prevClose = i > 0 ? allPrices[i - 1] : close;
+      if (hasRealOhlc && allOhlc && allOhlc[i]) {
+        return { o: allOhlc[i].o, h: allOhlc[i].h, l: allOhlc[i].l, c: close };
+      }
+      const spreadPad = Math.max(Math.abs(close - prevClose) * 0.35, close * 0.00018);
+      return {
+        o: prevClose,
+        h: Math.max(prevClose, close) + spreadPad,
+        l: Math.min(prevClose, close) - spreadPad,
+        c: close,
+      };
+    });
+
+    const spec = PAIR_SPECS[signalPair];
+    const modelSeries = computeChartModelSeries(
+      fullOhlc,
+      spec.pipSize,
+      activeSignal?.advanced.garch.alpha ?? 0.1,
+      activeSignal?.advanced.garch.beta ?? 0.84,
+    );
+
     const sliceLen = Math.min(64, allPrices.length);
     const startIdx = allPrices.length - sliceLen;
 
     const rows: ChartRow[] = [];
     for (let i = startIdx; i < allPrices.length; i++) {
-      const close = allPrices[i];
-      const prevClose = i > 0 ? allPrices[i - 1] : close;
-      let open = prevClose;
-      let high = Math.max(open, close);
-      let low = Math.min(open, close);
-
-      if (hasRealOhlc && allOhlc && allOhlc[i]) {
-        open = allOhlc[i].o;
-        high = allOhlc[i].h;
-        low = allOhlc[i].l;
-      } else {
-        const spreadPad = Math.max(Math.abs(close - prevClose) * 0.35, close * 0.00018);
-        high = Math.max(open, close) + spreadPad;
-        low = Math.min(open, close) - spreadPad;
-      }
-
+      const bar = fullOhlc[i];
       const fVal =
         fourierSeries.length === allPrices.length
           ? fourierSeries[i]
-          : fourierSeries[i - (allPrices.length - fourierSeries.length)] ?? close;
+          : fourierSeries[i - (allPrices.length - fourierSeries.length)] ?? bar.c;
 
       rows.push({
         idx: i - startIdx,
         label: allLabels[i] || `T${i}`,
-        open,
-        high,
-        low,
-        close,
-        candleRange: [low, high],
-        emaFast: emaFastArr[i] ?? close,
-        emaSlow: emaSlowArr[i] ?? close,
-        fourier: Number.isFinite(fVal) ? fVal : close,
+        open: bar.o,
+        high: bar.h,
+        low: bar.l,
+        close: bar.c,
+        candleRange: [bar.l, bar.h],
+        emaFast: emaFastArr[i] ?? bar.c,
+        emaSlow: emaSlowArr[i] ?? bar.c,
+        fourier: Number.isFinite(fVal) ? fVal : bar.c,
+        bbUpper: modelSeries.bbUpper[i] ?? bar.c,
+        bbMid: modelSeries.bbMid[i] ?? bar.c,
+        bbLower: modelSeries.bbLower[i] ?? bar.c,
+        macdHist: modelSeries.macdHistPips[i] ?? 0,
+        rsi7: modelSeries.rsi7[i] ?? 50,
+        hmmBull: modelSeries.hmmBullPct[i] ?? 33,
+        hmmChop: modelSeries.hmmChopPct[i] ?? 34,
+        hmmBear: modelSeries.hmmBearPct[i] ?? 33,
+        hmmRegime: modelSeries.hmmRegime[i] ?? 'CHOP',
+        garchVolBps: modelSeries.garchVolBps[i] ?? 0,
+        ofiFlow: modelSeries.ofiFlow[i] ?? 0,
+        ofiCumDelta: modelSeries.ofiCumDelta[i] ?? 0,
         isOutlier: outlierFlags[i],
       });
     }
 
+    // Group contiguous HMM regimes into ReferenceArea spans for crisp shading
+    const regimeSpans: Array<{ x1: string; x2: string; regime: 'BULL' | 'BEAR' | 'CHOP' }> = [];
+    if (rows.length > 1) {
+      let spanStart = 0;
+      for (let i = 1; i <= rows.length; i++) {
+        if (i === rows.length || rows[i].hmmRegime !== rows[spanStart].hmmRegime) {
+          regimeSpans.push({
+            x1: rows[spanStart].label,
+            x2: rows[i - 1].label,
+            regime: rows[spanStart].hmmRegime,
+          });
+          spanStart = i;
+        }
+      }
+    }
+
     const pairTrades = paperTrades.filter((t) => t.pair === signalPair).slice(0, 8);
-    const markers = isScalpMode
-      ? []
-      : pairTrades.map((t, i) => {
-          const targetIdx = Math.max(0, rows.length - 1 - i * 3);
-          return {
-            id: t.id,
-            label: rows[targetIdx]?.label ?? rows[rows.length - 1]?.label ?? '',
-            price: t.entryPrice,
-            direction: t.direction,
-          };
-        });
+    const markers =
+      interval === '1h'
+        ? pairTrades.map((t, i) => {
+            const targetIdx = Math.max(0, rows.length - 1 - i * 3);
+            return {
+              id: t.id,
+              label: rows[targetIdx]?.label ?? rows[rows.length - 1]?.label ?? '',
+              price: t.entryPrice,
+              direction: t.direction,
+            };
+          })
+        : [];
 
     const outlierDots = rows.filter((r) => r.isOutlier);
 
@@ -317,9 +410,13 @@ export function MarketModelChart({
       r.low,
       ...(showEma ? [r.emaFast, r.emaSlow] : []),
       ...(showFourier ? [r.fourier] : []),
+      ...(showBands ? [r.bbUpper, r.bbLower] : []),
     ]);
     if (showLevels) {
       boundsValues.push(activeEntry, activeStopLoss, activeTakeProfit);
+    }
+    if (showPivots && activeSignal) {
+      boundsValues.push(activeSignal.nearestSupport, activeSignal.nearestResistance);
     }
     if (showTrades) {
       markers.forEach((m) => boundsValues.push(m.price));
@@ -327,7 +424,7 @@ export function MarketModelChart({
     const finiteBounds = boundsValues.filter((v) => Number.isFinite(v) && v > 0);
     const minP = finiteBounds.length ? Math.min(...finiteBounds) : 0;
     const maxP = finiteBounds.length ? Math.max(...finiteBounds) : 1;
-    const pad = Math.max((maxP - minP) * 0.08, minP * (isScalpMode ? 0.0001 : 0.0004));
+    const pad = Math.max((maxP - minP) * 0.08, minP * 0.00018);
 
     return {
       usingLive,
@@ -335,6 +432,8 @@ export function MarketModelChart({
       fastPeriod,
       slowPeriod,
       rows,
+      regimeSpans,
+      garchLongRunBps: modelSeries.garchLongRunBps,
       markers,
       outlierDots,
       pairTrades,
@@ -343,8 +442,9 @@ export function MarketModelChart({
       outliersRemoved: qcRes.outliersRemoved,
     };
   }, [
-    activeScalpPayload,
-    isScalpMode,
+    activePayload,
+    activeSignal,
+    interval,
     liveDataset,
     signalPair,
     paperTrades,
@@ -353,6 +453,8 @@ export function MarketModelChart({
     activeTakeProfit,
     showEma,
     showFourier,
+    showBands,
+    showPivots,
     showLevels,
     showTrades,
   ]);
@@ -361,13 +463,6 @@ export function MarketModelChart({
     { id: 'candles', label: 'Candles', icon: CandlestickChart },
     { id: 'line', label: 'Line', icon: LineIcon },
     { id: 'area', label: 'Area', icon: TrendingUp },
-  ];
-
-  const intervalButtons: { id: ChartInterval; label: string }[] = [
-    { id: '1m', label: '1m' },
-    { id: '5m', label: '5m' },
-    { id: '15m', label: '15m' },
-    { id: '1h', label: '1h' },
   ];
 
   const overlays = [
@@ -379,11 +474,32 @@ export function MarketModelChart({
       toggle: () => setShowEma((v) => !v),
     },
     {
+      id: 'bands',
+      label: 'Z-Score ±2σ',
+      color: 'bg-teal-400',
+      active: showBands,
+      toggle: () => setShowBands((v) => !v),
+    },
+    {
       id: 'fourier',
       label: `Fourier (${chartData.dominantPeriod}b)`,
       color: 'bg-purple-400',
       active: showFourier,
       toggle: () => setShowFourier((v) => !v),
+    },
+    {
+      id: 'regimes',
+      label: 'HMM Regimes',
+      color: 'bg-emerald-400',
+      active: showRegimes,
+      toggle: () => setShowRegimes((v) => !v),
+    },
+    {
+      id: 'pivots',
+      label: 'S/R Pivots',
+      color: 'bg-stone-400',
+      active: showPivots,
+      toggle: () => setShowPivots((v) => !v),
     },
     {
       id: 'qc',
@@ -399,7 +515,7 @@ export function MarketModelChart({
       active: showLevels,
       toggle: () => setShowLevels((v) => !v),
     },
-    ...(!isScalpMode
+    ...(interval === '1h'
       ? [
           {
             id: 'trades',
@@ -412,49 +528,53 @@ export function MarketModelChart({
       : []),
   ];
 
-  const badgeText = activeScalpPayload
-    ? activeScalpPayload.marketClosed
-      ? `REAL ${interval.toUpperCase()} · MARKET CLOSED`
-      : `REAL ${interval.toUpperCase()} OHLC`
+  const badgeText = activePayload
+    ? activePayload.marketClosed
+      ? `Real ${interval} OHLC · Market closed`
+      : `Real ${interval} OHLC`
     : chartData.usingLive
-      ? chartData.hasRealOhlc
-        ? 'REAL 1H OHLC'
-        : 'REAL 1H CLOSE'
-      : 'SAMPLE FALLBACK';
+      ? 'Real 1h OHLC'
+      : 'Sample fallback';
 
   return (
-    <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-5 sm:p-6 space-y-4">
+    <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-5 sm:p-6 space-y-5">
       {/* Header row + Timeframe & Chart Style Switches */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <Activity className="w-4 h-4 text-emerald-500 shrink-0" />
             <h2 className="text-base font-semibold text-stone-900 dark:text-stone-100">
-              {signalPair} Market &amp; Live Models
+              {signalPair} Multi-Timeframe Chart &amp; 12-Model Signals
             </h2>
+            <span aria-hidden="true" className="text-stone-300 dark:text-white/20">·</span>
             <span
-              className={`px-2 py-0.5 text-[10px] font-mono font-semibold rounded border ${
-                activeScalpPayload?.marketClosed
-                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35'
+              className={`font-mono text-[11px] font-medium ${
+                activePayload?.marketClosed
+                  ? 'text-amber-600 dark:text-amber-400'
                   : chartData.usingLive
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
               }`}
             >
               {badgeText}
             </span>
+            {!isBotRunning && (
+              <>
+                <span aria-hidden="true" className="text-stone-300 dark:text-white/20">·</span>
+                <span className="font-mono text-[11px] text-stone-500 dark:text-stone-400">
+                  Demo bot paused
+                </span>
+              </>
+            )}
           </div>
           <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
-            {isScalpMode
-              ? `Short-interval ${interval} scalp feed (auto-refreshes every 15s while open) with fast EMA 5/13, RSI(7), 3-bar velocity & spread guard.`
-              : 'Hourly overview with EMA 9/21 trend slope, Fourier harmonic cycle, Kurtosis outlier spikes, and paper trade fills.'}
+            Compare real-candle 12-model predictions (net of Standard account spreads) from minutes to hours, weeks, and months.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Interval selector */}
           <div className="inline-flex rounded-md border border-stone-200 dark:border-white/15 bg-stone-100/80 dark:bg-black/30 p-0.5">
-            {intervalButtons.map((btn) => (
+            {ALL_INTERVALS.map((btn) => (
               <button
                 key={btn.id}
                 type="button"
@@ -470,7 +590,6 @@ export function MarketModelChart({
             ))}
           </div>
 
-          {/* Candles / Line / Area switch */}
           <div className="inline-flex rounded-md border border-stone-200 dark:border-white/15 bg-stone-100/80 dark:bg-black/30 p-0.5">
             {styleButtons.map(({ id, label, icon: Icon }) => (
               <button
@@ -489,160 +608,391 @@ export function MarketModelChart({
             ))}
           </div>
 
-          {isScalpMode && (
-            <button
-              type="button"
-              onClick={() => void loadScalpFeed(signalPair, interval)}
-              disabled={scalpLoading}
-              aria-label="Refresh short-interval bars"
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:opacity-90 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${scalpLoading ? 'animate-spin' : ''}`} />
-              <span>{scalpLoading ? '...' : 'Sync'}</span>
-            </button>
-          )}
-
-          {!isScalpMode && (
-            <span
-              className={`px-2.5 py-1 text-[11px] font-mono rounded border ${
-                isBotRunning
-                  ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-              }`}
-            >
-              Bot: <strong>{isBotRunning ? 'RUNNING' : 'PAUSED'}</strong>
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={() => void loadInterval(signalPair, interval)}
+            disabled={tfLoading}
+            aria-label="Refresh active timeframe candles"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:opacity-90 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${tfLoading ? 'animate-spin' : ''}`} />
+            <span>Sync</span>
+          </button>
         </div>
       </div>
 
-      {/* Short-Interval Live Scalp Decision Panel (1m / 5m / 15m) */}
-      {isScalpMode && (
-        <div className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/30 p-3.5 space-y-3">
-          {scalpError && !activeScalpPayload ? (
-            <div className="flex items-center gap-2 text-xs text-rose-600 dark:text-rose-400">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{scalpError}</span>
-            </div>
-          ) : !scalpSignal ? (
-            <div className="text-xs text-stone-500 dark:text-stone-400 font-mono">
-              Loading live {interval} candles for {signalPair}...
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`px-2.5 py-0.5 text-xs font-mono font-bold rounded ${
-                        scalpSignal.action === 'BUY'
-                          ? 'bg-emerald-600 text-white'
-                          : scalpSignal.action === 'SELL'
-                            ? 'bg-rose-600 text-white'
-                            : 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/40'
-                      }`}
-                    >
-                      {scalpSignal.action}
-                    </span>
-                    <span className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-                      {scalpSignal.headline}
-                    </span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-stone-300 dark:border-white/15 text-stone-600 dark:text-stone-300">
-                      Conviction: {scalpSignal.confidenceLabel}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-stone-600 dark:text-stone-300">
-                    {scalpSignal.reason}
-                  </p>
-                </div>
+      {/* Categorized Multi-Horizon Prediction Matrix (Minutes → Hours → Weeks → Months) */}
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-1">
+        {MATRIX_INTERVALS.map((iv) => {
+          const sig = matrixSignals[iv];
+          const selected = interval === iv;
+          const actionColor =
+            sig?.action === 'BUY'
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : sig?.action === 'SELL'
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-amber-600 dark:text-amber-400';
 
-                <div className="grid grid-cols-3 gap-3 shrink-0 text-[11px] font-mono tabular-nums">
-                  <div className="rounded border border-stone-200 dark:border-white/10 bg-white dark:bg-black/30 px-2.5 py-1.5">
-                    <div className="text-[10px] text-stone-500">Micro SL / TP</div>
-                    <div className="font-semibold text-stone-900 dark:text-stone-100">
-                      <span className="text-rose-600 dark:text-rose-400">{scalpSignal.slPips}p</span>
-                      {' / '}
-                      <span className="text-emerald-600 dark:text-emerald-400">{scalpSignal.tpPips}p</span>
-                    </div>
+          return (
+            <button
+              key={iv}
+              type="button"
+              onClick={() => setInterval(iv)}
+              className={`text-left rounded-md px-3 py-2.5 border transition-colors ${
+                selected
+                  ? 'border-amber-500 bg-amber-500/[0.08] dark:bg-amber-400/[0.08]'
+                  : 'border-stone-200 dark:border-white/10 hover:bg-stone-100/70 dark:hover:bg-white/[0.04]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[11px]">
+                <span className="font-mono font-semibold text-stone-900 dark:text-stone-100">
+                  {iv.toUpperCase()} {iv === '1h' ? '· Hours' : iv === '1d' ? '· Weeks' : iv === '1wk' ? '· Months' : ''}
+                </span>
+                <span className={`font-mono font-bold ${actionColor}`}>
+                  {sig ? sig.action : '—'}
+                </span>
+              </div>
+              {sig ? (
+                <>
+                  <div className="mt-1.5 text-[11px] font-mono tabular-nums text-stone-600 dark:text-stone-300">
+                    {sig.buyVotes}B / {sig.sellVotes}S · SL {sig.slPips}p · TP {sig.tpPips}p
                   </div>
-                  <div className="rounded border border-stone-200 dark:border-white/10 bg-white dark:bg-black/30 px-2.5 py-1.5">
-                    <div className="text-[10px] text-stone-500">Spread / TP</div>
-                    <div
-                      className={`font-semibold ${
-                        scalpSignal.spreadToTargetPct >= 35
+                  <div className="mt-0.5 text-[10px] font-mono tabular-nums text-stone-500 dark:text-stone-400 truncate">
+                    HMM {sig.advanced.hmm.regime} · {sig.advanced.garch.sizeMultiplier.toFixed(2)}× · GBDT {sig.advanced.gbdt.probUp}%
+                  </div>
+                </>
+              ) : (
+                <div className="mt-1.5 text-[11px] font-mono text-stone-400">
+                  Loading {iv}...
+                </div>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Active Timeframe 8-Model Decision Readout */}
+      <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-3">
+        {tfError && !activePayload ? (
+          <div className="flex items-center gap-2 text-xs text-rose-600 dark:text-rose-400">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{tfError}</span>
+          </div>
+        ) : !activeSignal ? (
+          <div className="text-xs text-stone-500 dark:text-stone-400 font-mono">
+            Training walk-forward GBDT &amp; evaluating 12 models on {signalPair} ({interval})...
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`px-2.5 py-0.5 text-xs font-mono font-bold rounded ${
+                      activeSignal.action === 'BUY'
+                        ? 'bg-emerald-600 text-white'
+                        : activeSignal.action === 'SELL'
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                    }`}
+                  >
+                    {activeSignal.action}
+                  </span>
+                  <span className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+                    {activeSignal.headline}
+                  </span>
+                  <span className="text-[11px] font-mono text-stone-500 dark:text-stone-400">
+                    · {activeSignal.tradingNote}
+                  </span>
+                </div>
+                <p className="text-xs text-stone-600 dark:text-stone-300">
+                  {activeSignal.reason}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-5 shrink-0 text-xs font-mono tabular-nums">
+                <div>
+                  <div className="text-[10px] text-stone-500">SL / TP</div>
+                  <div className="font-semibold">
+                    <span className="text-rose-600 dark:text-rose-400">{activeSignal.slPips}p</span>
+                    {' / '}
+                    <span className="text-emerald-600 dark:text-emerald-400">{activeSignal.tpPips}p</span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-stone-500">Spread / TP</div>
+                  <div
+                    className={`font-semibold ${
+                      activeSignal.spreadToTargetPct >= 35
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {activeSignal.spreadToTargetPct}% ({activeSignal.typicalSpreadPips}p)
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-stone-500">Net-of-spread ({activeSignal.backtest.totalSignals} sigs)</div>
+                  <div
+                    className={`font-semibold ${
+                      activeSignal.backtest.hitRatePct >= 55
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {activeSignal.backtest.totalSignals > 0
+                      ? `${activeSignal.backtest.hitRatePct}% (${activeSignal.backtest.wins}/${activeSignal.backtest.totalSignals})`
+                      : 'No setups'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <EntryShieldPanel
+              pair={signalPair}
+              interval={interval}
+              signal={activeSignal}
+              matrixSignals={matrixSignals}
+              marketClosed={Boolean(activePayload?.marketClosed)}
+            />
+
+            {/* Advanced Quant & ML Lab (Walk-Forward GBDT · HMM · GARCH(1,1) · OFI Proxy) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 pt-1">
+              {/* 1. Walk-Forward GBDT */}
+              <div className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-stone-800 dark:text-stone-100">
+                    Walk-Forward GBDT
+                  </span>
+                  <span
+                    className={`font-mono font-bold text-[10px] ${
+                      activeSignal.advanced.gbdt.vote === 'BUY'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : activeSignal.advanced.gbdt.vote === 'SELL'
                           ? 'text-rose-600 dark:text-rose-400'
                           : 'text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      {scalpSignal.spreadToTargetPct}% ({scalpSignal.typicalSpreadPips}p)
-                    </div>
-                  </div>
-                  <div className="rounded border border-stone-200 dark:border-white/10 bg-white dark:bg-black/30 px-2.5 py-1.5">
-                    <div className="text-[10px] text-stone-500">Last {scalpSignal.backtest.totalSignals} sigs</div>
-                    <div
-                      className={`font-semibold ${
-                        scalpSignal.backtest.hitRatePct >= 55
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      {scalpSignal.backtest.totalSignals > 0
-                        ? `${scalpSignal.backtest.hitRatePct}% (${scalpSignal.backtest.wins}/${scalpSignal.backtest.totalSignals})`
-                        : 'No setups'}
-                    </div>
-                  </div>
+                    }`}
+                  >
+                    {activeSignal.advanced.gbdt.vote}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-lg font-semibold text-stone-900 dark:text-stone-100">
+                    {activeSignal.advanced.gbdt.probUp}%
+                  </span>
+                  <span className="text-[10px] text-stone-500 dark:text-stone-400">
+                    P(up) · OOS{' '}
+                    {activeSignal.advanced.gbdt.oosSamples > 0
+                      ? `${activeSignal.advanced.gbdt.oosAccuracyPct}% (${activeSignal.advanced.gbdt.oosWins}/${activeSignal.advanced.gbdt.oosSamples})`
+                      : 'n/a'}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-stone-200 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      activeSignal.advanced.gbdt.probUp >= 56
+                        ? 'bg-emerald-500'
+                        : activeSignal.advanced.gbdt.probUp <= 44
+                          ? 'bg-rose-500'
+                          : 'bg-amber-500'
+                    }`}
+                    style={{ width: `${activeSignal.advanced.gbdt.probUp}%` }}
+                  />
+                </div>
+                <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate">
+                  {activeSignal.advanced.gbdt.treesCount} stumps · Top: {activeSignal.advanced.gbdt.topFeature}
                 </div>
               </div>
 
-              {/* 4 fast rules strip */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-                {scalpSignal.rules.map((r) => (
-                  <div
-                    key={r.id}
-                    className="rounded border border-stone-200 dark:border-white/10 bg-white dark:bg-black/25 px-2.5 py-1.5 text-[11px]"
+              {/* 2. Hidden Markov Regime Switching */}
+              <div className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-stone-800 dark:text-stone-100">
+                    HMM Regime Filter
+                  </span>
+                  <span
+                    className={`font-mono font-bold text-[10px] ${
+                      activeSignal.advanced.hmm.regime === 'BULL'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : activeSignal.advanced.hmm.regime === 'BEAR'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                    }`}
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="font-semibold text-stone-700 dark:text-stone-200">
-                        {r.label}
-                      </span>
-                      <span
-                        className={`font-mono font-bold text-[10px] ${
-                          r.vote === 'BUY'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : r.vote === 'SELL'
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : 'text-amber-600 dark:text-amber-400'
-                        }`}
-                      >
-                        {r.vote}
-                      </span>
-                    </div>
-                    <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
-                      {r.detail}
-                    </div>
-                  </div>
-                ))}
+                    {activeSignal.advanced.hmm.regime}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between font-mono tabular-nums text-[10px]">
+                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                    B {activeSignal.advanced.hmm.bullProb}%
+                  </span>
+                  <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                    C {activeSignal.advanced.hmm.chopProb}%
+                  </span>
+                  <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                    S {activeSignal.advanced.hmm.bearProb}%
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full overflow-hidden flex bg-stone-200 dark:bg-white/10">
+                  <div
+                    className="h-full bg-emerald-500"
+                    style={{ width: `${activeSignal.advanced.hmm.bullProb}%` }}
+                  />
+                  <div
+                    className="h-full bg-amber-400"
+                    style={{ width: `${activeSignal.advanced.hmm.chopProb}%` }}
+                  />
+                  <div
+                    className="h-full bg-rose-500"
+                    style={{ width: `${activeSignal.advanced.hmm.bearProb}%` }}
+                  />
+                </div>
+                <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate">
+                  3-state Gaussian HMM · {activeSignal.advanced.hmm.streakBars} bar streak
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-stone-500 dark:text-stone-400 pt-1 border-t border-stone-200 dark:border-white/10">
-                <span className="inline-flex items-center gap-1.5">
-                  <ShieldAlert className="w-3 h-3 text-amber-500 shrink-0" />
-                  <strong>Honest accuracy note:</strong> No indicator can predict seconds or minutes with 100% certainty. Spread &amp; slippage dominate sub-minute (15s–60s) trades.
-                </span>
-                {activeScalpPayload && (
-                  <span className="font-mono">
-                    Last bar: {activeScalpPayload.bars[activeScalpPayload.bars.length - 1]?.label} UTC · ATR(10) {scalpSignal.atrPips}p
+              {/* 3. GARCH(1,1) Volatility-Adjusted Sizing */}
+              <div className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-stone-800 dark:text-stone-100">
+                    GARCH(1,1) Sizing
                   </span>
-                )}
+                  <span
+                    className={`font-mono font-bold text-[10px] ${
+                      activeSignal.advanced.garch.regime === 'EXTREME'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : activeSignal.advanced.garch.regime === 'ELEVATED'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {activeSignal.advanced.garch.regime}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-lg font-semibold text-stone-900 dark:text-stone-100">
+                    {activeSignal.advanced.garch.sizeMultiplier.toFixed(2)}×
+                  </span>
+                  <span className="text-[10px] text-stone-500 dark:text-stone-400">
+                    {activeSignal.advanced.garch.forecastVolBps} / {activeSignal.advanced.garch.longRunVolBps} bps
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-stone-200 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      activeSignal.advanced.garch.volPercentile >= 90
+                        ? 'bg-rose-500'
+                        : activeSignal.advanced.garch.volPercentile >= 70
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(6, activeSignal.advanced.garch.volPercentile))}%` }}
+                  />
+                </div>
+                <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate">
+                  α {activeSignal.advanced.garch.alpha.toFixed(2)} · β {activeSignal.advanced.garch.beta.toFixed(2)} · {activeSignal.advanced.garch.volPercentile}th pct vol
+                </div>
               </div>
-            </>
-          )}
-        </div>
-      )}
+
+              {/* 4. Order-Flow Imbalance Proxy (OHLC) */}
+              <div className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-stone-800 dark:text-stone-100">
+                    OFI Proxy (OHLC)
+                  </span>
+                  <span
+                    className={`font-mono font-bold text-[10px] ${
+                      activeSignal.advanced.ofi.vote === 'BUY'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : activeSignal.advanced.ofi.vote === 'SELL'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {activeSignal.advanced.ofi.pressureLabel}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between font-mono tabular-nums">
+                  <span className="text-lg font-semibold text-stone-900 dark:text-stone-100">
+                    {activeSignal.advanced.ofi.netImbalance >= 0 ? '+' : ''}
+                    {activeSignal.advanced.ofi.netImbalance}%
+                  </span>
+                  <span className="text-[10px] text-stone-500 dark:text-stone-400">
+                    Δ {activeSignal.advanced.ofi.deltaSlope >= 0 ? '+' : ''}
+                    {activeSignal.advanced.ofi.deltaSlope.toFixed(2)} · Wick {activeSignal.advanced.ofi.wickBias >= 0 ? '+' : ''}
+                    {activeSignal.advanced.ofi.wickBias}%
+                  </span>
+                </div>
+                <div className="relative h-1.5 w-full rounded-full bg-stone-200 dark:bg-white/10 overflow-hidden">
+                  <div className="absolute left-1/2 top-0 bottom-0 w-px bg-stone-500/60" />
+                  <div
+                    className={`absolute top-0 bottom-0 ${
+                      activeSignal.advanced.ofi.netImbalance >= 0 ? 'bg-emerald-500' : 'bg-rose-500'
+                    }`}
+                    style={{
+                      left:
+                        activeSignal.advanced.ofi.netImbalance >= 0
+                          ? '50%'
+                          : `${50 + activeSignal.advanced.ofi.netImbalance / 2}%`,
+                      width: `${Math.min(50, Math.abs(activeSignal.advanced.ofi.netImbalance) / 2)}%`,
+                    }}
+                  />
+                </div>
+                <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate">
+                  Spot FX proxy (no centralized L2 book)
+                </div>
+              </div>
+            </div>
+
+            {/* Base 8-Model Technical & Statistical Breakdown Grid (4 x 2) */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              {activeSignal.rules.slice(0, 8).map((r) => (
+                <div
+                  key={r.id}
+                  className="py-2 px-2.5 border-b border-stone-200 dark:border-white/10 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200 truncate">
+                      {r.label}
+                    </span>
+                    <span
+                      className={`font-mono font-bold text-[10px] ${
+                        r.vote === 'BUY'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : r.vote === 'SELL'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {r.vote}
+                    </span>
+                  </div>
+                  <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
+                    {r.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-stone-400">
+              <span className="inline-flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                No model—including walk-forward GBDT, HMM, GARCH, or order-flow proxies—can guarantee profits, especially on short timeframes. Always use a hard Stop-Loss on your live account.
+              </span>
+              {activePayload && (
+                <span className="font-mono">
+                  Last bar {activePayload.bars[activePayload.bars.length - 1]?.label} UTC · ATR(10) {activeSignal.atrPips}p
+                </span>
+              )}
+            </div>
+          </>
+        )}
+      </div>
 
       {/* Model Overlay Toggle Strip */}
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-        <span className="text-stone-500 dark:text-stone-400 font-medium mr-1">Model Overlays:</span>
+        <span className="text-stone-500 dark:text-stone-400 font-medium mr-1">Overlays:</span>
         {overlays.map((ov) => (
           <button
             key={ov.id}
@@ -660,8 +1010,8 @@ export function MarketModelChart({
         ))}
       </div>
 
-      {/* Composed Candlestick / Line / Area + Model Curves */}
-      <div className="h-[320px] w-full">
+      {/* Main Composed Chart */}
+      <div className="h-[340px] w-full">
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart data={chartData.rows} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
             <defs>
@@ -716,6 +1066,17 @@ export function MarketModelChart({
                         Fourier {formatPrice(row.fourier, signalPair)}
                       </div>
                     )}
+                    {showBands && (
+                      <div className="text-[10px] text-teal-300">
+                        Z ±2σ: {formatPrice(row.bbLower, signalPair)} – {formatPrice(row.bbUpper, signalPair)}
+                      </div>
+                    )}
+                    <div className="text-[10px] text-stone-300 pt-0.5 border-t border-white/10">
+                      HMM <span className="font-semibold text-amber-300">{row.hmmRegime}</span> · RSI {row.rsi7} · MACD {row.macdHist >= 0 ? '+' : ''}{row.macdHist}p
+                    </div>
+                    <div className="text-[10px] text-stone-300">
+                      GARCH {row.garchVolBps}bps · OFI {row.ofiFlow >= 0 ? '+' : ''}{row.ofiFlow}
+                    </div>
                     {row.isOutlier && (
                       <div className="text-[10px] text-amber-400 font-semibold">
                         Kurtosis QC: spike outlier clipped
@@ -725,6 +1086,43 @@ export function MarketModelChart({
                 );
               }}
             />
+
+            {showRegimes &&
+              chartData.regimeSpans.map((sp, i) => (
+                <ReferenceArea
+                  key={`hmm-${i}-${sp.x1}`}
+                  x1={sp.x1}
+                  x2={sp.x2}
+                  fill={
+                    sp.regime === 'BULL'
+                      ? '#10B981'
+                      : sp.regime === 'BEAR'
+                        ? '#F43F5E'
+                        : '#F59E0B'
+                  }
+                  fillOpacity={sp.regime === 'CHOP' ? 0.04 : 0.075}
+                  strokeOpacity={0}
+                />
+              ))}
+
+            {showPivots && activeSignal && (
+              <>
+                <ReferenceLine
+                  y={activeSignal.nearestResistance}
+                  stroke="#A8A29E"
+                  strokeDasharray="6 4"
+                  strokeOpacity={0.65}
+                  label={{ value: 'R', position: 'insideTopLeft', fill: '#A8A29E', fontSize: 10 }}
+                />
+                <ReferenceLine
+                  y={activeSignal.nearestSupport}
+                  stroke="#A8A29E"
+                  strokeDasharray="6 4"
+                  strokeOpacity={0.65}
+                  label={{ value: 'S', position: 'insideBottomLeft', fill: '#A8A29E', fontSize: 10 }}
+                />
+              </>
+            )}
 
             {showLevels && (
               <>
@@ -745,6 +1143,38 @@ export function MarketModelChart({
                   stroke="#F43F5E"
                   strokeDasharray="4 4"
                   label={{ value: 'SL', position: 'insideBottomRight', fill: '#F43F5E', fontSize: 10 }}
+                />
+              </>
+            )}
+
+            {showBands && (
+              <>
+                <Line
+                  type="monotone"
+                  dataKey="bbUpper"
+                  stroke="#2DD4BF"
+                  strokeWidth={1.1}
+                  strokeDasharray="3 3"
+                  dot={false}
+                  isAnimationActive={false}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="bbMid"
+                  stroke="#2DD4BF"
+                  strokeWidth={0.9}
+                  strokeOpacity={0.5}
+                  dot={false}
+                  isAnimationActive={false}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="bbLower"
+                  stroke="#2DD4BF"
+                  strokeWidth={1.1}
+                  strokeDasharray="3 3"
+                  dot={false}
+                  isAnimationActive={false}
                 />
               </>
             )}
@@ -838,34 +1268,153 @@ export function MarketModelChart({
         </ResponsiveContainer>
       </div>
 
-      {/* Live 6-Model Status Strip (Hourly Consensus) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-3 border-t border-stone-200 dark:border-white/10">
-        {signalAlert.votes.map((v) => (
-          <div
-            key={v.model}
-            className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 px-2.5 py-2 text-[11px]"
-          >
-            <div className="flex items-center justify-between gap-1">
-              <span className="font-semibold text-stone-700 dark:text-stone-200 truncate">
-                {v.model}
-              </span>
-              <span
-                className={`font-mono font-bold text-[10px] ${
-                  v.vote === 'BUY'
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : v.vote === 'SELL'
-                      ? 'text-rose-600 dark:text-rose-400'
-                      : 'text-amber-600 dark:text-amber-400'
+      {/* Synchronized Model Sub-Charts (MACD+RSI, HMM Regimes, GARCH Vol, OFI Pressure) */}
+      <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold text-stone-700 dark:text-stone-200">
+            Live Model Sub-Chart ({interval.toUpperCase()} bars synced with candles above)
+          </span>
+          <div className="inline-flex rounded-md border border-stone-200 dark:border-white/15 bg-stone-100/80 dark:bg-black/30 p-0.5 text-[11px]">
+            {(
+              [
+                { id: 'macd_rsi', label: 'MACD + RSI' },
+                { id: 'hmm', label: 'HMM Regimes' },
+                { id: 'garch', label: 'GARCH(1,1) Vol' },
+                { id: 'ofi', label: 'OFI Pressure' },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSubChartTab(t.id)}
+                className={`px-2.5 py-1 rounded font-semibold transition-colors whitespace-nowrap ${
+                  subChartTab === t.id
+                    ? 'bg-amber-500 text-stone-950'
+                    : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
                 }`}
               >
-                {v.vote}
-              </span>
-            </div>
-            <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
-              {v.detail}
-            </div>
+                {t.label}
+              </button>
+            ))}
           </div>
-        ))}
+        </div>
+
+        <div className="h-[165px] w-full">
+          {subChartTab === 'macd_rsi' && (
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={chartData.rows} margin={{ top: 6, right: 12, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(168,162,158,0.14)" vertical={false} />
+                <XAxis dataKey="label" tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} minTickGap={34} />
+                <YAxis yAxisId="macd" tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} width={44} />
+                <YAxis yAxisId="rsi" orientation="right" domain={[0, 100]} tick={{ fontSize: 9, fill: '#F59E0B' }} axisLine={false} tickLine={false} width={32} />
+                <ReferenceLine yAxisId="macd" y={0} stroke="#78716C" strokeOpacity={0.5} />
+                <ReferenceLine yAxisId="rsi" y={70} stroke="#F43F5E" strokeDasharray="3 3" strokeOpacity={0.55} />
+                <ReferenceLine yAxisId="rsi" y={30} stroke="#10B981" strokeDasharray="3 3" strokeOpacity={0.55} />
+                <Tooltip
+                  contentStyle={{ backgroundColor: '#0B1914', borderColor: '#1F3A30', borderRadius: '6px', fontSize: '11px', color: '#F5F5F4' }}
+                />
+                <Bar yAxisId="macd" dataKey="macdHist" name="MACD Hist (pips)" isAnimationActive={false}>
+                  {chartData.rows.map((r, i) => (
+                    <Cell key={`mh-${i}`} fill={r.macdHist >= 0 ? '#10B981' : '#F43F5E'} fillOpacity={0.75} />
+                  ))}
+                </Bar>
+                <Line yAxisId="rsi" type="monotone" dataKey="rsi7" name="RSI(7)" stroke="#F59E0B" strokeWidth={1.6} dot={false} isAnimationActive={false} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          )}
+
+          {subChartTab === 'hmm' && (
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={chartData.rows} margin={{ top: 6, right: 12, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(168,162,158,0.14)" vertical={false} />
+                <XAxis dataKey="label" tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} minTickGap={34} />
+                <YAxis domain={[0, 100]} tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} width={38} tickFormatter={(v) => `${v}%`} />
+                <Tooltip
+                  contentStyle={{ backgroundColor: '#0B1914', borderColor: '#1F3A30', borderRadius: '6px', fontSize: '11px', color: '#F5F5F4' }}
+                />
+                <Area type="monotone" stackId="hmm" dataKey="hmmBull" name="Bull %" stroke="#10B981" fill="#10B981" fillOpacity={0.6} isAnimationActive={false} />
+                <Area type="monotone" stackId="hmm" dataKey="hmmChop" name="Chop %" stroke="#F59E0B" fill="#F59E0B" fillOpacity={0.45} isAnimationActive={false} />
+                <Area type="monotone" stackId="hmm" dataKey="hmmBear" name="Bear %" stroke="#F43F5E" fill="#F43F5E" fillOpacity={0.6} isAnimationActive={false} />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+
+          {subChartTab === 'garch' && (
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={chartData.rows} margin={{ top: 6, right: 12, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(168,162,158,0.14)" vertical={false} />
+                <XAxis dataKey="label" tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} minTickGap={34} />
+                <YAxis tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} width={44} tickFormatter={(v) => `${v}bp`} />
+                <ReferenceLine
+                  y={chartData.garchLongRunBps}
+                  stroke="#F59E0B"
+                  strokeDasharray="4 4"
+                  label={{ value: 'Long-run', position: 'insideTopRight', fill: '#F59E0B', fontSize: 9 }}
+                />
+                <Tooltip
+                  contentStyle={{ backgroundColor: '#0B1914', borderColor: '#1F3A30', borderRadius: '6px', fontSize: '11px', color: '#F5F5F4' }}
+                />
+                <Area type="monotone" dataKey="garchVolBps" name="GARCH Vol (bps)" stroke="#F59E0B" fill="#F59E0B" fillOpacity={0.25} strokeWidth={1.8} isAnimationActive={false} />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+
+          {subChartTab === 'ofi' && (
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={chartData.rows} margin={{ top: 6, right: 12, left: 0, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(168,162,158,0.14)" vertical={false} />
+                <XAxis dataKey="label" tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} minTickGap={34} />
+                <YAxis yAxisId="flow" tick={{ fontSize: 9, fill: '#A8A29E' }} axisLine={false} tickLine={false} width={40} />
+                <YAxis yAxisId="delta" orientation="right" tick={{ fontSize: 9, fill: '#C084FC' }} axisLine={false} tickLine={false} width={40} />
+                <ReferenceLine yAxisId="flow" y={0} stroke="#78716C" strokeOpacity={0.5} />
+                <Tooltip
+                  contentStyle={{ backgroundColor: '#0B1914', borderColor: '#1F3A30', borderRadius: '6px', fontSize: '11px', color: '#F5F5F4' }}
+                />
+                <Bar yAxisId="flow" dataKey="ofiFlow" name="OFI Bar Proxy" isAnimationActive={false}>
+                  {chartData.rows.map((r, i) => (
+                    <Cell key={`ofi-${i}`} fill={r.ofiFlow >= 0 ? '#10B981' : '#F43F5E'} fillOpacity={0.78} />
+                  ))}
+                </Bar>
+                <Line yAxisId="delta" type="monotone" dataKey="ofiCumDelta" name="Cum. Delta" stroke="#C084FC" strokeWidth={1.7} dot={false} isAnimationActive={false} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </div>
+
+      {/* Unified 10-Model Hourly Quant Consensus Strip */}
+      <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2">
+        <div className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
+          Unified 10-Model Hourly Consensus (ML · Fourier · Taylor · VAR · Kurtosis · Bayesian + GBDT · HMM · GARCH · OFI)
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          {signalAlert.votes.map((v) => (
+            <div
+              key={v.model}
+              className="py-1.5 px-2 border-b border-stone-200 dark:border-white/10 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="font-semibold text-stone-700 dark:text-stone-200 truncate">
+                  {v.model}
+                </span>
+                <span
+                  className={`font-mono font-bold text-[10px] ${
+                    v.vote === 'BUY'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : v.vote === 'SELL'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {v.vote}
+                </span>
+              </div>
+              <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
+                {v.detail}
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
 
       {chartData.pairTrades.length > 0 && (

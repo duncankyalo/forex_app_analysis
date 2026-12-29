@@ -80,9 +80,9 @@ import { ShareAppModal } from './components/ShareAppModal';
 import { TradeHelperChat } from './components/TradeHelperChat';
 import { useAppAutoUpdate } from './hooks/useAppAutoUpdate';
 
+const LiveChartsView = lazy(() => import('./components/LiveChartsView').then((m) => ({ default: m.LiveChartsView })));
 const AlgoBotView = lazy(() => import('./components/AlgoBotView').then((m) => ({ default: m.AlgoBotView })));
 const QuantLabView = lazy(() => import('./components/QuantLabView').then((m) => ({ default: m.QuantLabView })));
-const FundingAlertsView = lazy(() => import('./components/FundingAlertsView').then((m) => ({ default: m.FundingAlertsView })));
 const CalculatorView = lazy(() => import('./components/CalculatorView').then((m) => ({ default: m.CalculatorView })));
 const JournalView = lazy(() => import('./components/JournalView').then((m) => ({ default: m.JournalView })));
 const SessionsNewsView = lazy(() => import('./components/SessionsNewsView').then((m) => ({ default: m.SessionsNewsView })));
@@ -112,7 +112,9 @@ const THEME_META_COLOR: Record<AppTheme, string> = {
   aurum: '#0E0B07',
   plum: '#130B14',
   sunset: '#160D0B',
+  espresso: '#100C0A',
   paper: '#F7F5F0',
+  alpine: '#F1F4F2',
 };
 
 const DEFAULT_OWNER_PROFILE: OwnerContactProfile = {
@@ -143,9 +145,9 @@ function makeDocId(prefix: string): string {
 
 const VIEW_LABELS: Record<AppView, string> = {
   overview: 'Overview',
+  charts: 'Live Charts',
   bot: 'Algo Bot',
   quant: 'Quant Lab',
-  funding: 'Funding & SMS',
   calculator: 'Position Calc',
   journal: 'Journal',
   sessions: 'Sessions & News',
@@ -167,7 +169,9 @@ function DuncansLedgerApp() {
       saved === 'aurum' ||
       saved === 'plum' ||
       saved === 'sunset' ||
-      saved === 'paper'
+      saved === 'espresso' ||
+      saved === 'paper' ||
+      saved === 'alpine'
     ) {
       return saved;
     }
@@ -260,7 +264,7 @@ function DuncansLedgerApp() {
 
   // Theme & live ambient motion sync (also updates mobile PWA status bar color)
   useEffect(() => {
-    const isDarkTheme = theme !== 'paper';
+    const isDarkTheme = theme !== 'paper' && theme !== 'alpine';
     document.documentElement.classList.toggle('dark', isDarkTheme);
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(LS_KEYS.theme, theme);
@@ -1267,6 +1271,25 @@ function DuncansLedgerApp() {
 
             <button
               type="button"
+              onClick={() => {
+                const order: AppTheme[] = ['emerald', 'obsidian', 'espresso', 'aurum', 'plum', 'sunset', 'paper', 'alpine'];
+                const next = order[(order.indexOf(theme) + 1) % order.length];
+                setTheme(next);
+                notify(`Theme switched to ${next.charAt(0).toUpperCase() + next.slice(1)}`);
+              }}
+              title="Switch theme"
+              aria-label="Cycle live theme"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{ backgroundColor: 'var(--app-accent)' }}
+              />
+              <span className="hidden md:inline capitalize">{theme === 'paper' ? 'Ivory' : theme}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShareOpen(true)}
               title="Share Coded Link & QR"
               aria-label="Share Aitken Trade"
@@ -1348,7 +1371,6 @@ function DuncansLedgerApp() {
 
           {activeView === 'overview' && (
             <OverviewView
-              accessToken={accessToken}
               baseCurrency={baseCurrency}
               defaultBalance={defaultBalance}
               strategies={strategies}
@@ -1367,6 +1389,7 @@ function DuncansLedgerApp() {
               onRecordClosedPaperTrade={(res) => void handleRecordClosedPaperTrade(res)}
               onEnableNotifications={() => void handleEnableNotifications()}
               notifStatus={notifStatus}
+              onNotify={notify}
               liveEvents={liveEvents}
               liveDataset={liveDataset}
               onRefreshLiveData={() => void refreshLiveFeeds(true)}
@@ -1436,35 +1459,26 @@ function DuncansLedgerApp() {
               </div>
             )}
 
+            {activeView === 'charts' && (
+              <LiveChartsView
+                signalPair={signalPair}
+                onSelectSignalPair={setSignalPair}
+                signalAlert={signalAlert}
+                theme={theme}
+                liveDataset={liveDataset}
+                onRefreshLiveData={() => {
+                  void refreshLiveFeeds(true);
+                }}
+                isRefreshingLive={isRefreshingLive}
+                onNavigate={setActiveView}
+              />
+            )}
+
             {activeView === 'quant' && (
               <QuantLabView
                 journalEntries={journalEntries}
                 liveDataset={liveDataset}
                 liveUpdatedAt={liveMarket?.updatedAt}
-              />
-            )}
-
-            {activeView === 'funding' && (
-              <FundingAlertsView
-                baseCurrency={baseCurrency}
-                defaultBalance={defaultBalance}
-                riskPercent={activeStrategy?.riskPercent ?? 1.0}
-                signalPair={signalPair}
-                onSelectSignalPair={setSignalPair}
-                signalAlert={signalAlert}
-                horizons={horizons}
-                fundingLog={fundingLog}
-                onApplySimulatedFunding={handleApplySimulatedFunding}
-                onResetSimulatedBalance={handleResetSimulatedBalance}
-                alertPhone={alertPhone}
-                onChangeAlertPhone={setAlertPhone}
-                smsTriggers={smsTriggers}
-                onChangeSmsTriggers={setSmsTriggers}
-                notifStatus={notifStatus}
-                onEnableNotifications={() => void handleEnableNotifications()}
-                liveRates={liveRates}
-                ratesLive={Boolean(liveMarket?.ratesLive)}
-                ratesUpdatedAt={liveMarket?.ratesUpdatedAt}
               />
             )}
 

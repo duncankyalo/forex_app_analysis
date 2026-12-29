@@ -230,6 +230,13 @@ export const AppFooter = memo(function AppFooter({
                   </button>
                   <button
                     type="button"
+                    onClick={() => onNavigate('charts')}
+                    className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
+                  >
+                    Live Charts
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => onNavigate('bot')}
                     className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
                   >
@@ -241,13 +248,6 @@ export const AppFooter = memo(function AppFooter({
                     className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
                   >
                     Quant Lab
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('funding')}
-                    className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
-                  >
-                    Funding &amp; SMS
                   </button>
                   <button
                     type="button"

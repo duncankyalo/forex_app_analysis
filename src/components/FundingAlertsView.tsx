@@ -798,7 +798,7 @@ export function FundingAlertsView({
           <div className="space-y-2 pt-1 text-xs">
             <div className="text-[11px] font-medium text-stone-500 dark:text-stone-400">Alert Triggers</div>
             {[
-              { key: 'aligned' as const, label: 'BUY / SELL aligned (4+ of 6 models)' },
+              { key: 'aligned' as const, label: 'BUY / SELL aligned (6+ of 10 models)' },
               { key: 'newsPause' as const, label: 'High-impact news pause warning' },
               { key: 'dailyCap' as const, label: 'Daily risk cap reached reminder' },
             ].map((item) => (

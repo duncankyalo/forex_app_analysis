@@ -22,7 +22,27 @@ import {
 dotenv.config();
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+
+function parseCliArg(flag: string): string | undefined {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === flag && argv[i + 1] && !argv[i + 1].startsWith('-')) {
+      return argv[i + 1];
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
+const cliPort = Number(parseCliArg('--port'));
+const PORT =
+  Number.isFinite(cliPort) && cliPort > 0
+    ? cliPort
+    : Number(process.env.PORT) || 3000;
+const HOST = parseCliArg('--host') || process.env.HOST || '0.0.0.0';
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -710,17 +730,61 @@ app.get('/api/market-data', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Live Short-Interval Scalp Candles (1m / 5m / 15m OHLC via Yahoo Finance)
+// Live Multi-Timeframe Candles (1m / 5m / 15m / 1h / 4h / 1d / 1wk / 1mo OHLC via Yahoo Finance)
 // ---------------------------------------------------------------------------
-const SCALP_INTERVAL_CONFIG: Record<string, { range: string; ttlMs: number }> = {
-  '1m': { range: '1d', ttlMs: 12_000 },
-  '5m': { range: '5d', ttlMs: 20_000 },
-  '15m': { range: '5d', ttlMs: 30_000 },
+const SCALP_INTERVAL_CONFIG: Record<
+  string,
+  { upstreamInterval: string; range: string; ttlMs: number; aggregate4h?: boolean; labelMode: 'time' | 'datetime' | 'date' | 'month' }
+> = {
+  '1m': { upstreamInterval: '1m', range: '1d', ttlMs: 12_000, labelMode: 'time' },
+  '5m': { upstreamInterval: '5m', range: '5d', ttlMs: 20_000, labelMode: 'time' },
+  '15m': { upstreamInterval: '15m', range: '5d', ttlMs: 30_000, labelMode: 'datetime' },
+  '1h': { upstreamInterval: '1h', range: '1mo', ttlMs: 60_000, labelMode: 'datetime' },
+  '4h': { upstreamInterval: '1h', range: '3mo', ttlMs: 120_000, aggregate4h: true, labelMode: 'datetime' },
+  '1d': { upstreamInterval: '1d', range: '2y', ttlMs: 300_000, labelMode: 'date' },
+  '1wk': { upstreamInterval: '1wk', range: '5y', ttlMs: 600_000, labelMode: 'date' },
+  '1mo': { upstreamInterval: '1mo', range: '10y', ttlMs: 1_200_000, labelMode: 'month' },
 };
-const MAX_SCALP_CACHE_ENTRIES = 36;
+const MAX_SCALP_CACHE_ENTRIES = 96;
 const scalpCache = new Map<string, CachedEntry>();
 const scalpInFlight = new Map<string, Promise<CachedEntry>>();
 const scalpRateBuckets = new Map<string, number[]>();
+
+function formatBarLabel(tsSec: number, mode: 'time' | 'datetime' | 'date' | 'month'): string {
+  const iso = new Date(tsSec * 1000).toISOString();
+  if (mode === 'time') return iso.slice(11, 16); // HH:MM
+  if (mode === 'date') return iso.slice(0, 10); // YYYY-MM-DD
+  if (mode === 'month') return iso.slice(0, 7); // YYYY-MM
+  return `${iso.slice(5, 10)} ${iso.slice(11, 16)}`; // MM-DD HH:MM
+}
+
+function aggregateBarsTo4h(
+  rawBars: Array<{ ts: number; o: number; h: number; l: number; c: number }>,
+  decimals: number,
+): Array<{ ts: number; label: string; o: number; h: number; l: number; c: number }> {
+  const buckets = new Map<number, { ts: number; o: number; h: number; l: number; c: number }>();
+  for (const b of rawBars) {
+    const bucketTs = Math.floor(b.ts / 14_400) * 14_400;
+    const existing = buckets.get(bucketTs);
+    if (!existing) {
+      buckets.set(bucketTs, { ts: bucketTs, o: b.o, h: b.h, l: b.l, c: b.c });
+    } else {
+      existing.h = Math.max(existing.h, b.h);
+      existing.l = Math.min(existing.l, b.l);
+      existing.c = b.c;
+    }
+  }
+  return Array.from(buckets.values())
+    .sort((a, b) => a.ts - b.ts)
+    .map((b) => ({
+      ts: b.ts,
+      label: formatBarLabel(b.ts, 'datetime'),
+      o: Number(b.o.toFixed(decimals)),
+      h: Number(b.h.toFixed(decimals)),
+      l: Number(b.l.toFixed(decimals)),
+      c: Number(b.c.toFixed(decimals)),
+    }));
+}
 
 async function fetchScalpSeries(pair: string, interval: string): Promise<CachedEntry> {
   const key = `${pair}|${interval}`;
@@ -731,14 +795,14 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
     const symbol = YAHOO_PAIR_SYMBOLS[pair];
     const cfg = SCALP_INTERVAL_CONFIG[interval];
     const decimals = PAIR_DECIMALS[pair] ?? 5;
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(cfg.range)}`;
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(cfg.upstreamInterval)}&range=${encodeURIComponent(cfg.range)}`;
 
     const resp = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0' },
       signal: AbortSignal.timeout(8000),
     });
     if (!resp.ok) {
-      throw new Error(`Scalp feed upstream returned ${resp.status} for ${pair} ${interval}`);
+      throw new Error(`Feed upstream returned ${resp.status} for ${pair} ${interval}`);
     }
 
     const json = (await resp.json()) as {
@@ -766,7 +830,7 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
     const rawCloses = quote0?.close ?? [];
     const rawTimestamps = result?.timestamp ?? [];
 
-    const bars: Array<{ ts: number; label: string; o: number; h: number; l: number; c: number }> = [];
+    const rawBars: Array<{ ts: number; o: number; h: number; l: number; c: number }> = [];
     for (let i = 0; i < rawCloses.length; i++) {
       const c = rawCloses[i];
       const ts = rawTimestamps[i] ?? 0;
@@ -777,17 +841,20 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
         const open = typeof oRaw === 'number' && Number.isFinite(oRaw) && oRaw > 0 ? oRaw : c;
         const high = Math.max(open, c, typeof hRaw === 'number' && Number.isFinite(hRaw) && hRaw > 0 ? hRaw : c);
         const low = Math.min(open, c, typeof lRaw === 'number' && Number.isFinite(lRaw) && lRaw > 0 ? lRaw : c);
-        const iso = new Date(ts * 1000).toISOString();
-        bars.push({
-          ts,
-          label: iso.slice(11, 16), // HH:MM UTC
-          o: Number(open.toFixed(decimals)),
-          h: Number(high.toFixed(decimals)),
-          l: Number(low.toFixed(decimals)),
-          c: Number(c.toFixed(decimals)),
-        });
+        rawBars.push({ ts, o: open, h: high, l: low, c });
       }
     }
+
+    const bars = cfg.aggregate4h
+      ? aggregateBarsTo4h(rawBars, decimals)
+      : rawBars.map((b) => ({
+          ts: b.ts,
+          label: formatBarLabel(b.ts, cfg.labelMode),
+          o: Number(b.o.toFixed(decimals)),
+          h: Number(b.h.toFixed(decimals)),
+          l: Number(b.l.toFixed(decimals)),
+          c: Number(b.c.toFixed(decimals)),
+        }));
 
     if (bars.length < 30) {
       throw new Error(`Insufficient ${interval} bars returned for ${pair}.`);
@@ -796,7 +863,19 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
     const sliced = bars.slice(-160);
     const lastBar = sliced[sliced.length - 1];
     const ageMinutes = Math.max(0, Math.round((Date.now() - lastBar.ts * 1000) / 60_000));
-    const marketClosed = ageMinutes > 25;
+    const staleThreshold =
+      interval === '1mo'
+        ? 50_000
+        : interval === '1wk'
+          ? 14_400
+          : interval === '1d'
+            ? 4_320
+            : interval === '4h'
+              ? 300
+              : interval === '1h'
+                ? 90
+                : 25;
+    const marketClosed = ageMinutes > staleThreshold;
 
     const entry = buildCachedEntry({
       pair,
@@ -808,7 +887,9 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
       barCount: sliced.length,
       bars: sliced,
       updatedAt: new Date().toISOString(),
-      source: `Yahoo Finance ${interval} FX OHLC`,
+      source: cfg.aggregate4h
+        ? 'Yahoo Finance 4H FX OHLC (aggregated from 1H)'
+        : `Yahoo Finance ${interval} FX OHLC`,
     });
 
     if (!scalpCache.has(key) && scalpCache.size >= MAX_SCALP_CACHE_ENTRIES) {
@@ -827,20 +908,20 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
 
 app.get('/api/market-scalp', async (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  if (!recordRateHit(scalpRateBuckets, ip, 60_000, 45)) {
-    res.status(429).json({ error: 'Too many scalp feed requests. Please wait a few seconds.' });
+  if (!recordRateHit(scalpRateBuckets, ip, 60_000, 90)) {
+    res.status(429).json({ error: 'Too many chart feed requests. Please wait a few seconds.' });
     return;
   }
 
   const pair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
-  const interval = typeof req.query.interval === 'string' ? req.query.interval.trim().toLowerCase() : '1m';
+  const interval = typeof req.query.interval === 'string' ? req.query.interval.trim().toLowerCase() : '15m';
 
   if (!Object.prototype.hasOwnProperty.call(YAHOO_PAIR_SYMBOLS, pair)) {
     res.status(400).json({ error: `Unsupported pair: ${pair}` });
     return;
   }
   if (!Object.prototype.hasOwnProperty.call(SCALP_INTERVAL_CONFIG, interval)) {
-    res.status(400).json({ error: 'Interval must be 1m, 5m, or 15m.' });
+    res.status(400).json({ error: 'Interval must be 1m, 5m, 15m, 1h, 4h, 1d, 1wk, or 1mo.' });
     return;
   }
 
@@ -862,7 +943,7 @@ app.get('/api/market-scalp', async (req, res) => {
     const entry = await fetchScalpSeries(pair, interval);
     sendCachedEntry(req, res, entry, 10);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unexpected scalp data error.';
+    const msg = err instanceof Error ? err.message : 'Unexpected market data error.';
     res.status(502).json({ error: msg });
   }
 });
@@ -1344,8 +1425,30 @@ app.get('/api/access/status', (req, res) => {
     unlocked,
     configured,
     envConfigured,
-    needsSetup: !configured,
+    needsSetup: false,
+    humanOnly: true,
   });
+});
+
+app.post('/api/access/verify-human', (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!recordRateHit(accessRateBuckets, ip, 5 * 60_000, 20)) {
+    res.status(429).json({ error: 'Too many verification attempts. Please wait a moment.' });
+    return;
+  }
+  const { captchaToken, captchaAnswer } = (req.body || {}) as {
+    captchaToken?: unknown;
+    captchaAnswer?: unknown;
+  };
+  const cTok = typeof captchaToken === 'string' ? captchaToken : '';
+  const cAns = typeof captchaAnswer === 'string' ? captchaAnswer : '';
+  const cap = checkCaptchaToken(cTok, cAns);
+  if (!cap.ok) {
+    res.status(400).json({ error: cap.error });
+    return;
+  }
+  const sessionToken = signPayload({ scope: 'ledger_access', exp: Date.now() + 24 * 3600_000 });
+  res.json({ ok: true, token: sessionToken });
 });
 
 app.get('/api/access/challenge', (_req, res) => {
@@ -1849,7 +1952,7 @@ async function start() {
     }
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, HOST, () => {
     console.log(`Aitken Trade server listening on http://localhost:${PORT}`);
     // Delay pre-warming slightly so health checks pass immediately on cold boot
     const warmTimer = setTimeout(() => {
@@ -1864,6 +1967,7 @@ async function start() {
   });
   server.on('error', (err) => {
     console.error('Server listen error:', err);
+    process.exit(1);
   });
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;

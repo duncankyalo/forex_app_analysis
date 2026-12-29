@@ -43,6 +43,8 @@ import {
   runTaylorSeriesAnalysis,
   trainInBrowserClassifier,
 } from '../lib/quantEngine';
+import { runAdvancedQuantModels } from '../lib/advancedQuantModels';
+import type { ScalpBar } from '../lib/liveMarket';
 
 interface QuantLabViewProps {
   journalEntries: JournalEntry[];
@@ -51,6 +53,7 @@ interface QuantLabViewProps {
 }
 
 type QuantTab =
+  | 'advanced'
   | 'qc'
   | 'correlation'
   | 'bayes_var'
@@ -188,18 +191,102 @@ export function QuantLabView({
     URL.revokeObjectURL(url);
   };
 
-  // Unified consensus reading (plain-English summary across modules, never fake guarantee!)
+  // Compute the 4 advanced institutional models (Walk-Forward GBDT, HMM, GARCH(1,1), OFI Proxy)
+  const { advancedQuant, ofiBarSeries } = useMemo(() => {
+    const rawOhlc = dataset.ohlc?.[pair];
+    const bars: ScalpBar[] = prices.map((c, idx) => {
+      const prevC = idx > 0 ? prices[idx - 1] : c;
+      const b = rawOhlc && rawOhlc.length === prices.length ? rawOhlc[idx] : null;
+      return {
+        ts: idx * 3600,
+        label: dataset.labels[idx] || `T${idx}`,
+        o: b ? b.o : prevC,
+        h: b ? b.h : Math.max(prevC, c),
+        l: b ? b.l : Math.min(prevC, c),
+        c,
+      };
+    });
+
+    const emaOf = (vals: number[], period: number) => {
+      if (!vals.length) return [];
+      const k = 2 / (period + 1);
+      const out = [vals[0]];
+      for (let i = 1; i < vals.length; i++) out.push(vals[i] * k + out[i - 1] * (1 - k));
+      return out;
+    };
+    const rsiOf = (vals: number[], period = 7) => {
+      const out = new Array<number>(vals.length).fill(50);
+      if (vals.length <= period) return out;
+      let avgGain = 0;
+      let avgLoss = 0;
+      for (let i = 1; i <= period; i++) {
+        const diff = vals[i] - vals[i - 1];
+        if (diff >= 0) avgGain += diff;
+        else avgLoss -= diff;
+      }
+      avgGain /= period;
+      avgLoss /= period;
+      out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      for (let i = period + 1; i < vals.length; i++) {
+        const diff = vals[i] - vals[i - 1];
+        avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
+        avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
+        out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      }
+      return out;
+    };
+
+    const baseSlPips = pair === 'XAU/USD' ? 45 : pair.includes('JPY') ? 24 : 18;
+    const bundle = runAdvancedQuantModels(
+      bars,
+      emaOf(prices, 5),
+      emaOf(prices, 13),
+      rsiOf(prices, 7),
+      spec.pipSize,
+      baseSlPips,
+      3,
+    );
+
+    const recentBars = bars.slice(-30);
+    const ranges = recentBars.map((b) => Math.max(b.h - b.l, 0)).sort((a, b) => a - b);
+    const medRange = Math.max(ranges[Math.floor(ranges.length / 2)] ?? 0, 1e-9);
+    const flowSeries = recentBars.map((b) => {
+      const range = Math.max(b.h - b.l, 1e-9);
+      const clv = ((b.c - b.l) - (b.h - b.c)) / range;
+      const rel = Math.max(0.25, Math.min(3, range / medRange));
+      return { label: b.label, flow: Number((clv * rel).toFixed(2)) };
+    });
+
+    return { advancedQuant: bundle, ofiBarSeries: flowSeries };
+  }, [dataset, pair, prices, spec.pipSize]);
+
+  // Unified consensus reading across all 8 Quant Lab models (never a guarantee!)
   const consensusVotes = useMemo(() => {
-    const votes = [
+    const core = [
       { label: 'ML Classifier', dir: mlResult.signal === 'BUY' ? 1 : mlResult.signal === 'SELL' ? -1 : 0 },
       { label: 'Fourier Cycle', dir: fourier.nextCycleBias === 'Bullish' ? 1 : fourier.nextCycleBias === 'Bearish' ? -1 : 0 },
       { label: 'Taylor Slope', dir: taylor.velocity > 0 ? 1 : taylor.velocity < 0 ? -1 : 0 },
       { label: 'VAR(1) Lag', dir: varModel.nextStepReturnPct[0] > 0.01 ? 1 : varModel.nextStepReturnPct[0] < -0.01 ? -1 : 0 },
     ];
+    const baseSum = core.reduce((s, v) => s + v.dir, 0);
+    const garchDir = advancedQuant.garch.blocked ? 0 : baseSum > 0 ? 1 : baseSum < 0 ? -1 : 0;
+    const votes = [
+      ...core,
+      { label: 'GBDT (Walk-Fwd)', dir: advancedQuant.gbdt.vote === 'BUY' ? 1 : advancedQuant.gbdt.vote === 'SELL' ? -1 : 0 },
+      { label: 'HMM Regime', dir: advancedQuant.hmm.vote === 'BUY' ? 1 : advancedQuant.hmm.vote === 'SELL' ? -1 : 0 },
+      { label: 'GARCH(1,1)', dir: garchDir },
+      { label: 'OFI Proxy', dir: advancedQuant.ofi.vote === 'BUY' ? 1 : advancedQuant.ofi.vote === 'SELL' ? -1 : 0 },
+    ];
     const sum = votes.reduce((s, v) => s + v.dir, 0);
-    const summary = sum >= 2 ? 'Bullish Lean' : sum <= -2 ? 'Bearish Lean' : 'Mixed / Neutral';
+    const summary = advancedQuant.garch.blocked
+      ? 'Caution · High Vol'
+      : sum >= 3
+        ? 'Bullish Lean'
+        : sum <= -3
+          ? 'Bearish Lean'
+          : 'Mixed / Neutral';
     return { votes, summary, sum };
-  }, [mlResult, fourier, taylor, varModel]);
+  }, [mlResult, fourier, taylor, varModel, advancedQuant]);
 
   const corrCellStyle = (val: number) => {
     if (val >= 0.7) return 'bg-emerald-500/30 text-emerald-200 dark:text-emerald-200';
@@ -264,49 +351,56 @@ export function QuantLabView({
         </div>
       </div>
 
-      {/* Live Multi-Model Consensus Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-5 border border-slate-200 dark:border-slate-800 rounded-lg theme-surface divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800">
-        <div className="p-4">
-          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            {pair} Signal Readout
-          </div>
-          <div
-            className={`mt-1 text-base font-semibold ${
-              consensusVotes.sum >= 2
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : consensusVotes.sum <= -2
-                ? 'text-rose-600 dark:text-rose-400'
-                : 'text-amber-600 dark:text-amber-400'
-            }`}
-          >
-            {consensusVotes.summary}
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-            Research simulation only
-          </div>
-        </div>
-        {consensusVotes.votes.map((v) => (
-          <div key={v.label} className="p-4">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">{v.label}</div>
-            <div
-              className={`mt-1 text-sm font-mono font-semibold ${
-                v.dir > 0
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : v.dir < 0
+      {/* Live 8-Model Quant Lab Consensus Strip */}
+      <div className="border border-slate-200 dark:border-slate-800 rounded-lg theme-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-medium text-slate-500 dark:text-slate-400">
+              {pair} 8-Model Lab Readout:
+            </span>
+            <span
+              className={`font-semibold ${
+                advancedQuant.garch.blocked
                   ? 'text-rose-600 dark:text-rose-400'
-                  : 'text-slate-600 dark:text-slate-300'
+                  : consensusVotes.sum >= 3
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : consensusVotes.sum <= -3
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-amber-600 dark:text-amber-400'
               }`}
             >
-              {v.dir > 0 ? 'Bullish' : v.dir < 0 ? 'Bearish' : 'Neutral'}
-            </div>
+              {consensusVotes.summary}
+            </span>
           </div>
-        ))}
+          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+            Research simulation only · No model guarantees profits
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+          {consensusVotes.votes.map((v) => (
+            <div key={v.label} className="px-3 py-2.5">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{v.label}</div>
+              <div
+                className={`mt-0.5 text-xs font-mono font-semibold ${
+                  v.dir > 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : v.dir < 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {v.dir > 0 ? 'Bullish' : v.dir < 0 ? 'Bearish' : 'Neutral'}
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
 
       {/* Module Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-900/80 border border-slate-200/60 dark:border-slate-800/80 w-fit max-w-full overflow-x-auto">
         {(
           [
+            { id: 'advanced', label: 'GBDT · HMM · GARCH · OFI' },
             { id: 'qc', label: 'Kurtosis & Quality' },
             { id: 'correlation', label: 'Correlation & Scatter' },
             { id: 'bayes_var', label: 'Bayesian & VAR' },
@@ -328,6 +422,226 @@ export function QuantLabView({
           </button>
         ))}
       </div>
+
+      {/* TAB 0: Advanced ML, Regime, Volatility Sizing & Order-Flow Proxy */}
+      {activeTab === 'advanced' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+            {/* Walk-Forward GBDT */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 theme-surface p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Walk-Forward GBDT
+                </h2>
+                <span
+                  className={`font-mono text-xs font-bold ${
+                    advancedQuant.gbdt.vote === 'BUY'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : advancedQuant.gbdt.vote === 'SELL'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {advancedQuant.gbdt.vote}
+                </span>
+              </div>
+              <div className="font-mono tabular-nums">
+                <div className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
+                  {advancedQuant.gbdt.probUp}% <span className="text-xs font-normal text-slate-500">P(up)</span>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  OOS accuracy:{' '}
+                  {advancedQuant.gbdt.oosSamples > 0
+                    ? `${advancedQuant.gbdt.oosAccuracyPct}% (${advancedQuant.gbdt.oosWins}/${advancedQuant.gbdt.oosSamples})`
+                    : 'n/a'}
+                </div>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${
+                    advancedQuant.gbdt.probUp >= 56
+                      ? 'bg-emerald-500'
+                      : advancedQuant.gbdt.probUp <= 44
+                        ? 'bg-rose-500'
+                        : 'bg-amber-500'
+                  }`}
+                  style={{ width: `${advancedQuant.gbdt.probUp}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                {advancedQuant.gbdt.treesCount} L2-regularized 2nd-order boosted stumps (XGBoost/LightGBM style). Top feature: <span className="font-medium text-slate-700 dark:text-slate-200">{advancedQuant.gbdt.topFeature}</span>.
+              </p>
+            </div>
+
+            {/* HMM Regime Switching */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 theme-surface p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  HMM Regime Filter
+                </h2>
+                <span
+                  className={`font-mono text-xs font-bold ${
+                    advancedQuant.hmm.regime === 'BULL'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : advancedQuant.hmm.regime === 'BEAR'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {advancedQuant.hmm.regime}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                <div>
+                  <div className="text-[10px] text-slate-500">Bull</div>
+                  <div className="text-base font-semibold text-emerald-600 dark:text-emerald-400">{advancedQuant.hmm.bullProb}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Chop</div>
+                  <div className="text-base font-semibold text-amber-600 dark:text-amber-400">{advancedQuant.hmm.chopProb}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Bear</div>
+                  <div className="text-base font-semibold text-rose-600 dark:text-rose-400">{advancedQuant.hmm.bearProb}%</div>
+                </div>
+              </div>
+              <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
+                <div className="h-full bg-emerald-500" style={{ width: `${advancedQuant.hmm.bullProb}%` }} />
+                <div className="h-full bg-amber-400" style={{ width: `${advancedQuant.hmm.chopProb}%` }} />
+                <div className="h-full bg-rose-500" style={{ width: `${advancedQuant.hmm.bearProb}%` }} />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                3-state Gaussian Hidden Markov forward filter. Current state streak: <span className="font-mono font-medium text-slate-700 dark:text-slate-200">{advancedQuant.hmm.streakBars} bars</span>.
+              </p>
+            </div>
+
+            {/* GARCH(1,1) Volatility Sizing */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 theme-surface p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  GARCH(1,1) Vol Sizing
+                </h2>
+                <span
+                  className={`font-mono text-xs font-bold ${
+                    advancedQuant.garch.regime === 'EXTREME'
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : advancedQuant.garch.regime === 'ELEVATED'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {advancedQuant.garch.regime}
+                </span>
+              </div>
+              <div className="font-mono tabular-nums">
+                <div className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
+                  {advancedQuant.garch.sizeMultiplier.toFixed(2)}× <span className="text-xs font-normal text-slate-500">size scalar</span>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Next vol {advancedQuant.garch.forecastVolBps} bps vs {advancedQuant.garch.longRunVolBps} bps ({advancedQuant.garch.volPercentile}th pct)
+                </div>
+              </div>
+              <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className={`h-full rounded-full ${
+                    advancedQuant.garch.volPercentile >= 90
+                      ? 'bg-rose-500'
+                      : advancedQuant.garch.volPercentile >= 70
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(6, advancedQuant.garch.volPercentile))}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                α={advancedQuant.garch.alpha.toFixed(2)}, β={advancedQuant.garch.beta.toFixed(2)} (persistence {advancedQuant.garch.persistence.toFixed(2)}). Vol-adjusted SL: <span className="font-mono font-medium text-slate-700 dark:text-slate-200">{advancedQuant.garch.recommendedSlPips}p</span>.
+              </p>
+            </div>
+
+            {/* Order-Flow Imbalance Proxy */}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 theme-surface p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  OFI Proxy (OHLC)
+                </h2>
+                <span
+                  className={`font-mono text-xs font-bold ${
+                    advancedQuant.ofi.vote === 'BUY'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : advancedQuant.ofi.vote === 'SELL'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {advancedQuant.ofi.pressureLabel}
+                </span>
+              </div>
+              <div className="font-mono tabular-nums">
+                <div className="text-2xl font-semibold text-slate-900 dark:text-slate-100">
+                  {advancedQuant.ofi.netImbalance >= 0 ? '+' : ''}
+                  {advancedQuant.ofi.netImbalance}% <span className="text-xs font-normal text-slate-500">5-bar net</span>
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Δ slope {advancedQuant.ofi.deltaSlope >= 0 ? '+' : ''}{advancedQuant.ofi.deltaSlope.toFixed(2)} · Wick bias {advancedQuant.ofi.wickBias >= 0 ? '+' : ''}{advancedQuant.ofi.wickBias}%
+                </div>
+              </div>
+              <div className="relative h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div className="absolute left-1/2 top-0 bottom-0 w-px bg-slate-500/70" />
+                <div
+                  className={`absolute top-0 bottom-0 ${
+                    advancedQuant.ofi.netImbalance >= 0 ? 'bg-emerald-500' : 'bg-rose-500'
+                  }`}
+                  style={{
+                    left:
+                      advancedQuant.ofi.netImbalance >= 0
+                        ? '50%'
+                        : `${50 + advancedQuant.ofi.netImbalance / 2}%`,
+                    width: `${Math.min(50, Math.abs(advancedQuant.ofi.netImbalance) / 2)}%`,
+                  }}
+                />
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Approximated from Close Location Value × relative bar range. Spot FX has no centralized Level-2 order book.
+              </p>
+            </div>
+          </div>
+
+          {/* 30-Bar Intrabar Order-Flow Pressure Chart */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 theme-surface p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {pair} Signed Order-Flow Pressure (Last 30 Hourly Bars)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Green bars show closes near highs with expanded range (buying pressure proxy); rose bars show closes near lows (selling pressure proxy).
+                </p>
+              </div>
+            </div>
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={ofiBarSeries} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.14)" vertical={false} />
+                  <XAxis dataKey="label" tick={{ fill: '#94A3B8', fontSize: 10 }} interval={4} axisLine={false} tickLine={false} />
+                  <YAxis tick={{ fill: '#94A3B8', fontSize: 11 }} axisLine={false} tickLine={false} width={44} />
+                  <ReferenceLine y={0} stroke="#64748B" />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: '#0F172A', borderColor: '#1E293B', borderRadius: '6px', fontSize: '12px', color: '#F1F5F9' }}
+                  />
+                  <Bar dataKey="flow" name="OFI Proxy" radius={[2, 2, 0, 0]}>
+                    {ofiBarSeries.map((entry, idx) => (
+                      <Cell
+                        key={`${entry.label}-${idx}`}
+                        fill={entry.flow >= 0 ? '#10B981' : '#F43F5E'}
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: Kurtosis Data Cleaning, Quality Control & Descriptive Statistics */}
       {activeTab === 'qc' && (
@@ -1007,7 +1321,7 @@ export function QuantLabView({
                   1. Pick a Regulated Broker
                 </div>
                 <p className="text-slate-600 dark:text-slate-400">
-                  Use brokers with strong regulation and official APIs (such as OANDA REST, Interactive Brokers, IG, or Pepperstone via MT5).
+                  Use regulated brokers with official MT5 or REST APIs and verify real spreads on a demo account first.
                 </p>
               </div>
               <div className="space-y-1">

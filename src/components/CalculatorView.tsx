@@ -42,7 +42,7 @@ export function CalculatorView({
   const [riskPercent, setRiskPercent] = useState<number>(1.0);
   const [stopLossPips, setStopLossPips] = useState<number>(18);
   const [takeProfitPips, setTakeProfitPips] = useState<number>(42);
-  const [leverage, setLeverage] = useState<number>(50);
+  const [leverage, setLeverage] = useState<number>(400);
   const [presetName, setPresetName] = useState('');
   const [copiedLots, setCopiedLots] = useState(false);
 

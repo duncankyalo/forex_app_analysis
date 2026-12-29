@@ -2,8 +2,8 @@ import {
   LayoutDashboard,
   Bot,
   FlaskConical,
-  Wallet,
   Calculator,
+  CandlestickChart,
   BookOpen,
 } from 'lucide-react';
 import type { AppView } from '../types/trading';
@@ -15,9 +15,9 @@ interface MobileBottomNavProps {
 
 const ITEMS: { id: AppView; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'Home', icon: LayoutDashboard },
+  { id: 'charts', label: 'Charts', icon: CandlestickChart },
   { id: 'bot', label: 'Bot', icon: Bot },
   { id: 'quant', label: 'Quant', icon: FlaskConical },
-  { id: 'funding', label: 'Fund', icon: Wallet },
   { id: 'calculator', label: 'Calc', icon: Calculator },
   { id: 'journal', label: 'Log', icon: BookOpen },
 ];

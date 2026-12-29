@@ -20,6 +20,8 @@ import {
 } from 'lucide-react';
 import { TradeExecutionDesk, type ClosedGuardedTradeResult } from './TradeExecutionDesk';
 import { MarketModelChart } from './MarketModelChart';
+import { MarketTape } from './MarketTape';
+import { PriceAlertsDesk } from './PriceAlertsDesk';
 import type {
   AccountCurrency,
   AppView,
@@ -48,24 +50,22 @@ export interface CustomPaperOrder {
   lots: number;
   stopLoss: number;
   takeProfit: number;
-  brokerName: 'Pepperstone' | 'Exness';
+  brokerName: string;
   timeframeLabel: string;
 }
 
 const BROKER_OPTIONS = [
   {
-    id: 'Pepperstone' as const,
-    label: 'Pepperstone',
-    license: 'CMA #128',
-    spreadNote: 'Razor ~0.1–0.4 pips (MT5 / cTrader)',
-    url: 'https://pepperstone.com/en-ke/',
+    id: 'Standard' as const,
+    label: 'Standard Account',
+    license: '1:400',
+    spreadNote: 'Standard · $0 comm, spread-only · 1:400',
   },
   {
-    id: 'Exness' as const,
-    label: 'Exness',
-    license: 'CMA #162',
-    spreadNote: 'Raw ~0.0–0.3 pips (Exness Terminal / MT5)',
-    url: 'https://www.exness.com/',
+    id: 'ECN' as const,
+    label: 'ECN / MT5 Desk',
+    license: 'MT5',
+    spreadNote: 'Tight spread · institutional feed',
   },
 ];
 
@@ -77,7 +77,6 @@ const DURATION_OPTIONS = [
 ];
 
 interface OverviewViewProps {
-  accessToken: string | null;
   baseCurrency: AccountCurrency;
   defaultBalance: number;
   strategies: BotStrategy[];
@@ -96,6 +95,7 @@ interface OverviewViewProps {
   onRecordClosedPaperTrade: (result: ClosedGuardedTradeResult) => void;
   onEnableNotifications: () => void;
   notifStatus: string;
+  onNotify?: (message: string) => void;
   liveEvents: EconomicEvent[] | null;
   liveDataset: MultiPairDataset | null;
   onRefreshLiveData: () => void;
@@ -103,7 +103,6 @@ interface OverviewViewProps {
 }
 
 export function OverviewView({
-  accessToken,
   baseCurrency,
   defaultBalance,
   strategies,
@@ -122,6 +121,7 @@ export function OverviewView({
   onRecordClosedPaperTrade,
   onEnableNotifications,
   notifStatus,
+  onNotify,
   liveEvents,
   liveDataset,
   onRefreshLiveData,
@@ -205,21 +205,21 @@ export function OverviewView({
   };
 
   return (
-    <div className="space-y-6">
-      {/* Intro row */}
+    <div className="space-y-7">
+      {/* Editorial Intro row */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-stone-900 dark:text-stone-100">
-            Trading Overview
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-stone-900 dark:text-stone-100">
+            Trading Desk
           </h1>
           <p className="mt-1 text-sm text-stone-600 dark:text-stone-400">
-            Combined Buy/Sell signal alerts, risk sizing, journal analytics, and live session timing.
+            Real-time rates, multi-model signal consensus, risk guards, and direct execution planning.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             onClick={() => onNavigate('quant')}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 theme-surface text-stone-700 dark:text-stone-200 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 theme-surface text-stone-700 dark:text-stone-200 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
           >
             Open Quant Lab
           </button>
@@ -237,33 +237,39 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Combined Signal Alert Card — User reviews alert and hits Buy or Sell manually */}
-      <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-5 sm:p-6 space-y-4">
+      {/* Live Multi-Pair Ticker, 9-Pair Scanner & Currency Strength */}
+      <MarketTape
+        signalPair={signalPair}
+        onSelectPair={onSelectSignalPair}
+        liveDataset={liveDataset}
+      />
+
+      {/* Signal Alert & Execution Desk */}
+      <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-5 sm:p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
               <span className="font-semibold text-amber-600 dark:text-amber-400">
-                Signal Alert Desk
+                Signal Desk
               </span>
+              <span aria-hidden="true">·</span>
               <span
-                className={`px-2 py-0.5 text-[10px] font-mono font-semibold rounded border ${
+                className={
                   signalAlert.dataSource === 'LIVE'
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
-                }`}
+                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                    : 'text-amber-600 dark:text-amber-400 font-medium'
+                }
               >
-                {signalAlert.dataSource === 'LIVE' ? 'LIVE 1H FEED' : 'SAMPLE FALLBACK'}
+                {signalAlert.dataSource === 'LIVE' ? 'Live 1h feed' : 'Fallback quotes'}
               </span>
-              <span className="text-stone-400">·</span>
-              <span className="font-mono text-stone-500 dark:text-stone-400 tabular-nums">
-                {signalAlert.generatedAt}
-              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">{signalAlert.generatedAt}</span>
               <button
                 type="button"
                 onClick={onRefreshLiveData}
                 disabled={isRefreshingLive}
                 title="Refresh live FX rates, prices & news"
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-500 hover:text-amber-500 dark:text-stone-400 dark:hover:text-amber-400 disabled:opacity-50"
+                className="inline-flex items-center gap-1 ml-1 font-medium text-stone-600 hover:text-amber-500 dark:text-stone-300 dark:hover:text-amber-400 disabled:opacity-50"
               >
                 <RefreshCw className={`w-3 h-3 ${isRefreshingLive ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
@@ -307,45 +313,14 @@ export function OverviewView({
               <Bell className="w-3.5 h-3.5 text-amber-500" />
               <span>{notifStatus === 'granted' ? 'Alerts On' : 'Notify Me'}</span>
             </button>
-
-            <button
-              onClick={() =>
-                onManualPaperAction({
-                  direction: 'BUY',
-                  lots: customLots,
-                  stopLoss: ticketMetrics.stopLoss,
-                  takeProfit: ticketMetrics.takeProfit,
-                  brokerName: activeBroker.id,
-                  timeframeLabel: `${activeDuration.label} (${activeDuration.code})`,
-                })
-              }
-              className="px-4 py-2 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap"
-            >
-              Quick Paper BUY
-            </button>
-            <button
-              onClick={() =>
-                onManualPaperAction({
-                  direction: 'SELL',
-                  lots: customLots,
-                  stopLoss: ticketMetrics.stopLoss,
-                  takeProfit: ticketMetrics.takeProfit,
-                  brokerName: activeBroker.id,
-                  timeframeLabel: `${activeDuration.label} (${activeDuration.code})`,
-                })
-              }
-              className="px-4 py-2 text-xs font-semibold rounded-md bg-rose-600 hover:bg-rose-500 text-white transition-colors whitespace-nowrap"
-            >
-              Quick Paper SELL
-            </button>
           </div>
         </div>
 
         <TradeExecutionDesk
-          accessToken={accessToken}
           baseCurrency={baseCurrency}
           defaultBalance={defaultBalance}
           signalPair={signalPair}
+          onSelectPair={onSelectSignalPair}
           signalAlert={signalAlert}
           horizons={horizons}
           nowUtc={nowUtc}
@@ -357,14 +332,6 @@ export function OverviewView({
             <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
               Trade Budget by Time Horizon (Planned balance: {formatMoney(defaultBalance, baseCurrency)})
             </span>
-            <button
-              type="button"
-              onClick={() => onNavigate('funding')}
-              className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap"
-            >
-              <span>Funding &amp; SMS Alerts</span>
-              <ArrowRight className="w-3 h-3" />
-            </button>
           </div>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
             {horizons.map((h) => (
@@ -407,6 +374,24 @@ export function OverviewView({
         stopLoss={ticketMetrics.stopLoss}
         takeProfit={ticketMetrics.takeProfit}
         isBotRunning={isBotRunning}
+      />
+
+      {/* Real Price Alerts, Desk Bell, Session Timeline & Pre-Trade Discipline */}
+      <PriceAlertsDesk
+        signalPair={signalPair}
+        signalAlert={signalAlert}
+        liveDataset={liveDataset}
+        nowUtc={nowUtc}
+        baseCurrency={baseCurrency}
+        defaultBalance={defaultBalance}
+        journalEntries={journalEntries}
+        paperTrades={paperTrades}
+        onAlertFired={(msg) => {
+          if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+            onEnableNotifications();
+          }
+          onNotify?.(msg);
+        }}
       />
 
       {/* 4-column summary strip */}

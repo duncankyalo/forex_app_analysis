@@ -15,6 +15,8 @@ import {
   runTaylorSeriesAnalysis,
   trainInBrowserClassifier,
 } from './quantEngine';
+import { runAdvancedQuantModels } from './advancedQuantModels';
+import type { ScalpBar } from './liveMarket';
 
 export interface SignalVote {
   model: string;
@@ -85,7 +87,7 @@ export function computeCombinedSignalAlert(
       (ev.currency === base || ev.currency === quote || ev.typicalPairImpact.includes(pair)),
   );
 
-  const votes: SignalVote[] = [
+  const baseVotes: SignalVote[] = [
     {
       model: 'ML Classifier',
       vote: ml.signal === 'BUY' ? 'BUY' : ml.signal === 'SELL' ? 'SELL' : 'WAIT',
@@ -118,26 +120,113 @@ export function computeCombinedSignalAlert(
     },
   ];
 
+  // Build hourly OHLC bar series for the 4 advanced quant/ML models
+  const rawOhlc = dataset.ohlc?.[pair];
+  const hourlyBars: ScalpBar[] = prices.map((c, idx) => {
+    const prevC = idx > 0 ? prices[idx - 1] : c;
+    const bar = rawOhlc && rawOhlc.length === prices.length ? rawOhlc[idx] : null;
+    return {
+      ts: idx * 3600,
+      label: dataset.labels[idx] || `T${idx}`,
+      o: bar ? bar.o : prevC,
+      h: bar ? bar.h : Math.max(prevC, c),
+      l: bar ? bar.l : Math.min(prevC, c),
+      c,
+    };
+  });
+
+  // Compute EMA 5/13 and RSI(7) strictly for Walk-Forward GBDT feature inputs
+  const emaOf = (vals: number[], period: number) => {
+    if (!vals.length) return [];
+    const k = 2 / (period + 1);
+    const out = [vals[0]];
+    for (let i = 1; i < vals.length; i++) out.push(vals[i] * k + out[i - 1] * (1 - k));
+    return out;
+  };
+  const rsiOf = (vals: number[], period = 7) => {
+    const out = new Array<number>(vals.length).fill(50);
+    if (vals.length <= period) return out;
+    let avgGain = 0;
+    let avgLoss = 0;
+    for (let i = 1; i <= period; i++) {
+      const diff = vals[i] - vals[i - 1];
+      if (diff >= 0) avgGain += diff;
+      else avgLoss -= diff;
+    }
+    avgGain /= period;
+    avgLoss /= period;
+    out[period] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    for (let i = period + 1; i < vals.length; i++) {
+      const diff = vals[i] - vals[i - 1];
+      avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
+      avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
+      out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    }
+    return out;
+  };
+
+  const baseSlPips = pair === 'XAU/USD' ? 45 : pair.includes('JPY') ? 24 : 18;
+  const advanced = runAdvancedQuantModels(
+    hourlyBars,
+    emaOf(prices, 5),
+    emaOf(prices, 13),
+    rsiOf(prices, 7),
+    spec.pipSize,
+    baseSlPips,
+    3,
+  );
+
+  // GARCH(1,1) acts strictly as a volatility risk gate & lot-size multiplier (never inflates directional votes)
+  const votes: SignalVote[] = [
+    ...baseVotes,
+    {
+      model: 'GBDT (Walk-Fwd)',
+      vote: advanced.gbdt.vote,
+      detail: advanced.gbdt.detail,
+    },
+    {
+      model: 'HMM Regime',
+      vote: advanced.hmm.vote,
+      detail: advanced.hmm.detail,
+    },
+    {
+      model: 'GARCH(1,1) Gate',
+      vote: 'WAIT',
+      detail: advanced.garch.blocked
+        ? `VETO · ${advanced.garch.detail}`
+        : `PASS · ${advanced.garch.detail}`,
+    },
+    {
+      model: 'OFI Proxy',
+      vote: advanced.ofi.vote,
+      detail: advanced.ofi.detail,
+    },
+  ];
+
   const buyVotes = votes.filter((v) => v.vote === 'BUY').length;
   const sellVotes = votes.filter((v) => v.vote === 'SELL').length;
   const newsPaused = Boolean(upcomingRiskEvent);
 
+  // Volatility-adjusted stop loss and risk sizing from GARCH(1,1)
+  const slPips = Number(Math.max(baseSlPips, advanced.garch.recommendedSlPips).toFixed(1));
+  const tpPips = Math.round(slPips * 2.1);
+  const spreadBlocked = tpPips < spec.typicalSpreadPips * 3.5;
+
   let action: 'BUY' | 'SELL' | 'WAIT' = 'WAIT';
-  if (!newsPaused) {
-    if (buyVotes >= 4 && buyVotes >= sellVotes + 2) action = 'BUY';
-    else if (sellVotes >= 4 && sellVotes >= buyVotes + 2) action = 'SELL';
+  if (!newsPaused && !advanced.garch.blocked && !spreadBlocked) {
+    if (buyVotes >= 5 && buyVotes >= sellVotes + 2) action = 'BUY';
+    else if (sellVotes >= 5 && sellVotes >= buyVotes + 2) action = 'SELL';
   }
 
-  const slPips = pair === 'XAU/USD' ? 45 : pair.includes('JPY') ? 24 : 18;
-  const tpPips = Math.round(slPips * 2.1);
+  const garchScaledRisk = Math.max(0.25, Math.min(5, riskPercent * Math.min(1, advanced.garch.sizeMultiplier)));
   const pos = calculatePositionSize({
     pair,
     accountCurrency: currency,
     accountBalance: balance,
-    riskPercent,
+    riskPercent: garchScaledRisk,
     stopLossPips: slPips,
     takeProfitPips: tpPips,
-    leverage: 50,
+    leverage: 400,
   });
 
   const slDist = slPips * spec.pipSize;
@@ -150,17 +239,20 @@ export function computeCombinedSignalAlert(
   );
 
   let headline = `WAIT on ${pair} — signals are mixed`;
-  let reason = `${buyVotes} bullish vs ${sellVotes} bearish across 6 models. Staying flat avoids low-conviction entries.`;
+  let reason = `${buyVotes} bullish vs ${sellVotes} bearish across 9 directional models (+ GARCH risk gate). Staying flat avoids low-conviction entries.`;
 
   if (newsPaused && upcomingRiskEvent) {
     headline = `PAUSE ${pair} — ${upcomingRiskEvent.eventTitle} in ${Math.max(0, upcomingRiskEvent.offsetMinutesFromNow)}m`;
     reason = 'High-impact news causes widened spreads and slippage. Wait for volatility to settle before entering.';
+  } else if (advanced.garch.blocked) {
+    headline = `WAIT on ${pair} — GARCH volatility spike (${advanced.garch.volRatio.toFixed(2)}×)`;
+    reason = `Conditional volatility is in the ${advanced.garch.volPercentile}th percentile. Wait for calm or reduce size to ${advanced.garch.sizeMultiplier.toFixed(2)}×.`;
   } else if (action === 'BUY') {
-    headline = `BUY alert ready for ${pair} (${buyVotes}/6 models aligned)`;
-    reason = 'Statistical, cycle, and ML signals lean upward. Confirm manually in your broker app (demo first).';
+    headline = `BUY alert ready for ${pair} (${buyVotes}/9 directional models aligned)`;
+    reason = `ML, cycle, GBDT (${advanced.gbdt.probUp}% up), HMM (${advanced.hmm.regime}), and OFI lean upward. GARCH size ${advanced.garch.sizeMultiplier.toFixed(2)}× · Standard spread ${spec.typicalSpreadPips}p.`;
   } else if (action === 'SELL') {
-    headline = `SELL alert ready for ${pair} (${sellVotes}/6 models aligned)`;
-    reason = 'Statistical, cycle, and ML signals lean downward. Confirm manually in your broker app (demo first).';
+    headline = `SELL alert ready for ${pair} (${sellVotes}/9 directional models aligned)`;
+    reason = `ML, cycle, GBDT (${advanced.gbdt.probUp}% up), HMM (${advanced.hmm.regime}), and OFI lean downward. GARCH size ${advanced.garch.sizeMultiplier.toFixed(2)}× · Standard spread ${spec.typicalSpreadPips}p.`;
   }
 
   return {
@@ -196,7 +288,11 @@ export function computeHorizonTradeAllocations(
   const baseRiskPct = Math.min(5, Math.max(0.25, Number.isFinite(riskPercent) ? riskPercent : 1));
   const alignmentVotes = Math.max(signal.buyVotes, signal.sellVotes);
   const aligned = signal.action === 'BUY' || signal.action === 'SELL';
-  const confidenceFactor = signal.newsPaused ? 0 : aligned ? Math.min(1, alignmentVotes / 6 + 0.15) : 0;
+  const confidenceFactor = signal.newsPaused
+    ? 0
+    : aligned
+      ? Math.min(1, alignmentVotes / Math.max(1, signal.totalVotes) + 0.15)
+      : 0;
 
   const baseStatus: HorizonAllocation['status'] = signal.newsPaused
     ? 'PAUSED'
@@ -230,7 +326,7 @@ export function computeHorizonTradeAllocations(
       guidance = signal.newsPaused
         ? 'High-impact news is close. Risk 0 until spreads normalize.'
         : !aligned
-          ? 'Mixed votes right now. Hold cash and wait for 4/6 alignment.'
+          ? `Mixed votes right now. Hold cash and wait for 6/${signal.totalVotes} alignment.`
           : 'Half-size scalp risk cap to absorb spread and slippage noise.';
     } else if (id === 'hours') {
       guidance = signal.newsPaused

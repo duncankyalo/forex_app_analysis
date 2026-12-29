@@ -43,12 +43,14 @@ interface SettingsViewProps {
 }
 
 const THEME_CHOICES: { id: AppTheme; label: string; desc: string; swatch: string }[] = [
-  { id: 'emerald', label: 'Forest Emerald', desc: 'Breathing deep pine aurora & amber shimmer', swatch: 'bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400' },
-  { id: 'obsidian', label: 'Charcoal Gold', desc: 'Flowing champagne gold over dark obsidian', swatch: 'bg-gradient-to-r from-stone-700 via-amber-500 to-yellow-300' },
-  { id: 'aurum', label: 'Gilded Vault', desc: 'Molten bronze & gold ribbons on espresso black', swatch: 'bg-gradient-to-r from-amber-700 via-yellow-400 to-amber-500' },
-  { id: 'plum', label: 'Velvet Plum', desc: 'Midnight plum with shifting copper-rose light', swatch: 'bg-gradient-to-r from-fuchsia-600 via-purple-500 to-orange-400' },
-  { id: 'sunset', label: 'Savanna Dusk', desc: 'Warm burnt-sienna, rose & honey dusk glow', swatch: 'bg-gradient-to-r from-orange-600 via-rose-500 to-amber-400' },
-  { id: 'paper', label: 'Warm Ivory', desc: 'Sunlit editorial desk with soft sage & gold', swatch: 'bg-gradient-to-r from-amber-100 via-stone-200 to-emerald-200 border border-stone-400/60' },
+  { id: 'emerald', label: 'Forest Emerald', desc: 'Deep pine desk with subtle emerald & amber light', swatch: 'bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400' },
+  { id: 'obsidian', label: 'Charcoal Gold', desc: 'Champagne gold over crisp dark obsidian', swatch: 'bg-gradient-to-r from-stone-700 via-amber-500 to-yellow-300' },
+  { id: 'espresso', label: 'Espresso Desk', desc: 'Roasted walnut leather with burnished copper highlights', swatch: 'bg-gradient-to-r from-stone-800 via-amber-600 to-orange-300' },
+  { id: 'aurum', label: 'Gilded Vault', desc: 'Molten bronze & gold tones on espresso black', swatch: 'bg-gradient-to-r from-amber-700 via-yellow-400 to-amber-500' },
+  { id: 'plum', label: 'Velvet Plum', desc: 'Midnight plum with warm copper-rose depth', swatch: 'bg-gradient-to-r from-fuchsia-600 via-purple-500 to-orange-400' },
+  { id: 'sunset', label: 'Savanna Dusk', desc: 'Burnt-sienna, rose & honey dusk warmth', swatch: 'bg-gradient-to-r from-orange-600 via-rose-500 to-amber-400' },
+  { id: 'paper', label: 'Warm Ivory', desc: 'Sunlit editorial paper desk with sage & brass', swatch: 'bg-gradient-to-r from-amber-100 via-stone-200 to-emerald-200 border border-stone-400/60' },
+  { id: 'alpine', label: 'Alpine Daylight', desc: 'Crisp cool-neutral morning desk with spruce green', swatch: 'bg-gradient-to-r from-slate-100 via-teal-200 to-emerald-400 border border-stone-400/60' },
 ];
 
 const REFRESH_OPTIONS = [

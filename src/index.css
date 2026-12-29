@@ -73,6 +73,17 @@
   --aura-3: rgba(245, 158, 11, 0.18);
 }
 
+[data-theme="espresso"] {
+  --app-canvas: #100C0A;
+  --app-sidebar: #17120E;
+  --app-surface: #1F1813;
+  --app-border: #382B21;
+  --app-accent: #E09F5A;
+  --aura-1: rgba(224, 159, 90, 0.22);
+  --aura-2: rgba(16, 185, 129, 0.14);
+  --aura-3: rgba(180, 83, 9, 0.16);
+}
+
 [data-theme="paper"] {
   --app-canvas: #F7F5F0;
   --app-sidebar: #FFFDF9;
@@ -82,6 +93,17 @@
   --aura-1: rgba(245, 158, 11, 0.14);
   --aura-2: rgba(16, 185, 129, 0.11);
   --aura-3: rgba(217, 119, 6, 0.09);
+}
+
+[data-theme="alpine"] {
+  --app-canvas: #F1F4F2;
+  --app-sidebar: #FAFCFB;
+  --app-surface: #FFFFFF;
+  --app-border: #D6DFDA;
+  --app-accent: #0F766E;
+  --aura-1: rgba(15, 118, 110, 0.11);
+  --aura-2: rgba(16, 185, 129, 0.10);
+  --aura-3: rgba(217, 119, 6, 0.07);
 }
 
 @layer base {
@@ -294,9 +316,77 @@
   background-image: radial-gradient(ellipse 65% 40% at 25% -5%, rgba(217, 119, 6, 0.09), transparent 70%),
     radial-gradient(ellipse 40% 34% at 85% 15%, rgba(16, 185, 129, 0.08), transparent 70%);
 }
-[data-theme="paper"] .page-aura-settings {
-  background-image: radial-gradient(ellipse 65% 40% at 65% -6%, rgba(217, 119, 6, 0.08), transparent 70%),
-    radial-gradient(ellipse 42% 36% at 15% 18%, rgba(16, 185, 129, 0.07), transparent 72%);
+[data-theme="paper"] .page-aura-settings,
+[data-theme="alpine"] .page-aura-settings {
+  background-image: radial-gradient(ellipse 65% 40% at 65% -6%, rgba(15, 118, 110, 0.07), transparent 70%),
+    radial-gradient(ellipse 42% 36% at 15% 18%, rgba(16, 185, 129, 0.06), transparent 72%);
+}
+[data-theme="alpine"] .page-aura-overview {
+  background-image: radial-gradient(ellipse 68% 40% at 15% -5%, rgba(15, 118, 110, 0.09), transparent 70%);
+}
+[data-theme="alpine"] .page-aura-bot {
+  background-image: radial-gradient(ellipse 65% 40% at 85% -5%, rgba(16, 185, 129, 0.09), transparent 70%);
+}
+[data-theme="alpine"] .page-aura-quant {
+  background-image: radial-gradient(ellipse 70% 44% at 50% -8%, rgba(139, 92, 246, 0.07), transparent 72%),
+    radial-gradient(ellipse 40% 35% at 92% 18%, rgba(15, 118, 110, 0.07), transparent 70%);
+}
+[data-theme="alpine"] .page-aura-sessions {
+  background-image: radial-gradient(ellipse 65% 38% at 30% -5%, rgba(15, 118, 110, 0.09), transparent 70%);
+}
+
+/* Smooth GPU-only ticker marquee & live update cues */
+@keyframes aitkenTapeMarquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.aitken-tape-track {
+  display: flex;
+  width: max-content;
+  animation: aitkenTapeMarquee 42s linear infinite;
+  will-change: transform;
+}
+
+.aitken-tape-wrap:hover .aitken-tape-track,
+.aitken-tape-wrap:focus-within .aitken-tape-track,
+[data-ambient="off"] .aitken-tape-track {
+  animation-play-state: paused;
+}
+
+@keyframes aitkenFlashUp {
+  0% {
+    background-color: rgba(16, 185, 129, 0.24);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes aitkenFlashDown {
+  0% {
+    background-color: rgba(244, 63, 94, 0.24);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.flash-up {
+  animation: aitkenFlashUp 0.9s ease-out;
+}
+
+.flash-down {
+  animation: aitkenFlashDown 0.9s ease-out;
+}
+
+/* Crisp ledger table row hover */
+.ledger-row {
+  transition: background-color 0.16s ease;
 }
 
 @media (prefers-reduced-motion: reduce) {

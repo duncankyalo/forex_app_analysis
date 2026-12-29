@@ -4,9 +4,9 @@ import {
   Bot,
   FlaskConical,
   Calculator,
+  CandlestickChart,
   BookOpen,
   Clock,
-  Wallet,
   Settings,
   Code2,
   Lock,
@@ -34,9 +34,9 @@ interface SidebarProps {
 
 const NAV_ITEMS: { id: AppView; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'charts', label: 'Live Charts', icon: CandlestickChart },
   { id: 'bot', label: 'Algo Bot', icon: Bot },
   { id: 'quant', label: 'Quant Lab', icon: FlaskConical },
-  { id: 'funding', label: 'Funding & SMS', icon: Wallet },
   { id: 'calculator', label: 'Position Calc', icon: Calculator },
   { id: 'journal', label: 'Journal', icon: BookOpen },
   { id: 'sessions', label: 'Sessions & News', icon: Clock },
@@ -47,10 +47,12 @@ const NAV_ITEMS: { id: AppView; label: string; icon: typeof LayoutDashboard }[] 
 const THEME_OPTIONS: { id: AppTheme; label: string; swatch: string }[] = [
   { id: 'emerald', label: 'Forest', swatch: 'bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400' },
   { id: 'obsidian', label: 'Charcoal', swatch: 'bg-gradient-to-r from-stone-700 via-amber-500 to-yellow-300' },
+  { id: 'espresso', label: 'Espresso', swatch: 'bg-gradient-to-r from-stone-800 via-amber-600 to-orange-300' },
   { id: 'aurum', label: 'Gold Vault', swatch: 'bg-gradient-to-r from-amber-700 via-yellow-400 to-amber-500' },
   { id: 'plum', label: 'Plum', swatch: 'bg-gradient-to-r from-fuchsia-600 via-purple-500 to-orange-400' },
   { id: 'sunset', label: 'Dusk', swatch: 'bg-gradient-to-r from-orange-600 via-rose-500 to-amber-400' },
   { id: 'paper', label: 'Ivory', swatch: 'bg-gradient-to-r from-amber-100 via-stone-200 to-emerald-200 border border-stone-400/60' },
+  { id: 'alpine', label: 'Alpine', swatch: 'bg-gradient-to-r from-slate-100 via-teal-200 to-emerald-400 border border-stone-400/60' },
 ];
 
 export const Sidebar = memo(function Sidebar({
@@ -148,7 +150,7 @@ export const Sidebar = memo(function Sidebar({
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-md border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 transition-colors whitespace-nowrap"
           >
             <Share2 className="w-3.5 h-3.5" />
-            <span>Share App (Coded Link)</span>
+            <span>Share App</span>
           </button>
 
           <div className="grid grid-cols-2 gap-1.5">
