@@ -67,25 +67,23 @@ function readAlertPrefs(): AlertPrefs {
   }
 }
 
+const CLOSE_WINDOW_SCHEDULE: Array<{ id: ScalpInterval; label: string; window: string }> = [
+  { id: '1m', label: '1m', window: 'up to ~20s' },
+  { id: '5m', label: '5m', window: 'up to ~45s' },
+  { id: '15m', label: '15m', window: 'up to ~2m 15s' },
+  { id: '1h', label: '1h', window: 'up to ~9 min' },
+  { id: '4h', label: '4h', window: 'up to ~10 min' },
+  { id: '1d', label: '1D', window: 'up to ~2h 24m' },
+  { id: '1wk', label: '1W', window: 'up to ~16h 48m' },
+  { id: '1mo', label: '1M', window: 'up to ~3 days' },
+];
+
+function getCloseWindowEntry(interval: ScalpInterval) {
+  return CLOSE_WINDOW_SCHEDULE.find((e) => e.id === interval) ?? CLOSE_WINDOW_SCHEDULE[2];
+}
+
 function getCloseWindowSummary(interval: ScalpInterval): string {
-  switch (interval) {
-    case '1m':
-      return 'up to ~20s';
-    case '5m':
-      return 'up to ~45s';
-    case '15m':
-      return 'up to ~2m 15s';
-    case '1h':
-      return 'up to ~9 min';
-    case '4h':
-      return 'up to ~10 min';
-    case '1d':
-      return 'up to ~2h 24m';
-    case '1wk':
-      return 'up to ~16h 48m';
-    case '1mo':
-      return 'up to ~3 days';
-  }
+  return getCloseWindowEntry(interval).window;
 }
 
 async function firePhoneNotification(title: string, body: string): Promise<boolean> {
@@ -124,11 +122,18 @@ export function EntryShieldPanel({
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   );
   const [smsGateway, setSmsGateway] = useState<{ configured: boolean; provider: string | null } | null>(null);
-  const [greenToast, setGreenToast] = useState<{ title: string; body: string; at: string; isTest?: boolean } | null>(null);
+  const [greenToast, setGreenToast] = useState<{
+    title: string;
+    body: string;
+    at: string;
+    interval: ScalpInterval;
+    isTest?: boolean;
+  } | null>(null);
   const [smsFeedback, setSmsFeedback] = useState<string>('');
   const [showAlertControls, setShowAlertControls] = useState(false);
 
   const lastAlertKeyRef = useRef<string>('');
+  const candleCloseLeftRef = useRef<number>(0);
   const stableRef = useRef<{ key: string; sinceMs: number }>({
     key: `${pair}|${interval}|${signal.action}`,
     sinceMs: Date.now(),
@@ -204,6 +209,7 @@ export function EntryShieldPanel({
       }),
     [pair, interval, signal, matrixSignals, nowMs, marketClosed, stabilitySeconds, cooldownSecondsLeft],
   );
+  candleCloseLeftRef.current = shield.candleCloseSecondsLeft;
 
   const sendSmsAlert = useCallback(
     async (phone: string, message: string, isTest: boolean) => {
@@ -237,13 +243,16 @@ export function EntryShieldPanel({
 
   const triggerConfirmedAlerts = useCallback(
     (isTest: boolean) => {
+      const winEntry = getCloseWindowEntry(interval);
+      const closesIn = formatCountdown(candleCloseLeftRef.current);
+      const actionLabel = signal.action === 'WAIT' && isTest ? 'Sample BUY' : signal.action;
       const title = isTest
-        ? `TEST · GREEN ENTRY ${pair} (${interval.toUpperCase()})`
-        : `GREEN ENTRY · ${signal.action} ${pair} (${interval.toUpperCase()})`;
-      const body = `${signal.action === 'WAIT' && isTest ? 'Sample BUY' : signal.action} @ ${formatPrice(signal.entryPrice, pair)} | SL ${formatPrice(signal.stopLoss, pair)} | TP ${formatPrice(signal.takeProfit, pair)} | Window ${getCloseWindowSummary(interval)}`;
+        ? `TEST · GREEN ENTRY ${pair} (${winEntry.label})`
+        : `GREEN ENTRY · ${signal.action} ${pair} (${winEntry.label})`;
+      const body = `${actionLabel} @ ${formatPrice(signal.entryPrice, pair)} | SL ${formatPrice(signal.stopLoss, pair)} | TP ${formatPrice(signal.takeProfit, pair)} | Green window (${winEntry.label}: ${winEntry.window}, closes in ${closesIn})`;
       const at = new Date().toTimeString().slice(0, 8);
 
-      setGreenToast({ title, body, at, isTest });
+      setGreenToast({ title, body, at, interval, isTest });
 
       if (prefs.bellEnabled) {
         playDeskAlertChime('confirmed');
@@ -315,8 +324,9 @@ export function EntryShieldPanel({
         : 'text-rose-600 dark:text-rose-400';
 
   const holdPct = Math.min(100, Math.round((stabilitySeconds / HOLD_TARGET_SECONDS) * 100));
+  const activeWindow = getCloseWindowEntry(interval);
   const smsDraftHref = `sms:${prefs.smsPhone.replace(/[^\d+]/g, '')}?&body=${encodeURIComponent(
-    `Aitken Trade ${pair} (${interval.toUpperCase()}): ${signal.action} @ ${formatPrice(signal.entryPrice, pair)} | SL ${formatPrice(signal.stopLoss, pair)} | TP ${formatPrice(signal.takeProfit, pair)}`,
+    `Aitken Trade ${pair} (${activeWindow.label}): ${signal.action} @ ${formatPrice(signal.entryPrice, pair)} | SL ${formatPrice(signal.stopLoss, pair)} | TP ${formatPrice(signal.takeProfit, pair)} | Green window (${activeWindow.label}: ${activeWindow.window})`,
   )}`;
 
   return (
@@ -324,13 +334,29 @@ export function EntryShieldPanel({
       {/* Live In-App Green Entry Toast Banner */}
       {greenToast && (
         <div className="rounded-md border border-emerald-500 bg-emerald-600 text-white px-3.5 py-2.5 flex items-start justify-between gap-3 shadow-sm">
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-2.5 min-w-0">
             <BellRing className="w-4 h-4 mt-0.5 shrink-0 animate-pulse" />
-            <div>
+            <div className="min-w-0">
               <div className="text-xs font-mono font-bold tracking-wide">
                 {greenToast.title} · {greenToast.at}
               </div>
               <p className="text-[11px] opacity-95 mt-0.5 font-mono">{greenToast.body}</p>
+              <p className="text-[10px] font-mono leading-relaxed mt-1 opacity-90">
+                {CLOSE_WINDOW_SCHEDULE.map((item, idx) => (
+                  <span key={item.id}>
+                    {idx > 0 && <span className="opacity-65"> · </span>}
+                    <span
+                      className={
+                        item.id === greenToast.interval
+                          ? 'font-bold bg-white/25 px-1 py-0.5 rounded text-white'
+                          : 'opacity-85'
+                      }
+                    >
+                      {item.label}: {item.window}
+                    </span>
+                  </span>
+                ))}
+              </p>
             </div>
           </div>
           <button
@@ -346,15 +372,34 @@ export function EntryShieldPanel({
 
       {/* Verdict Header */}
       <div className={`rounded-md border px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${verdictStyle}`}>
-        <div className="flex items-start gap-2.5">
+        <div className="flex items-start gap-2.5 min-w-0">
           <VerdictIcon className={`w-4 h-4 mt-0.5 shrink-0 ${iconColor}`} />
-          <div>
+          <div className="min-w-0">
             <div className="text-xs font-mono font-bold tracking-wide">
-              {shield.verdictTitle} · {pair} ({interval.toUpperCase()})
+              {shield.verdictTitle} · {pair} ({activeWindow.label})
             </div>
             <p className="text-[11px] opacity-90 mt-0.5">{shield.verdictReason}</p>
-            <p className="text-[10px] font-mono opacity-75 mt-0.5">
-              Green window max duration on {interval.toUpperCase()}: {getCloseWindowSummary(interval)} (closes early if price stretches or votes flip)
+            <p className="text-[10px] font-mono opacity-85 mt-1 leading-relaxed">
+              <span className="font-semibold">
+                Green window ({activeWindow.label}): {getCloseWindowSummary(interval)}
+              </span>
+              <span className="opacity-70"> (closes early if price stretches or votes flip)</span>
+            </p>
+            <p className="text-[10px] font-mono leading-relaxed mt-0.5 opacity-80">
+              {CLOSE_WINDOW_SCHEDULE.map((item, idx) => (
+                <span key={item.id}>
+                  {idx > 0 && <span className="opacity-55"> · </span>}
+                  <span
+                    className={
+                      item.id === interval
+                        ? 'font-bold bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 px-1 py-0.5 rounded'
+                        : 'opacity-75'
+                    }
+                  >
+                    {item.label}: {item.window}
+                  </span>
+                </span>
+              ))}
             </p>
           </div>
         </div>
