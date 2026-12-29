@@ -1159,35 +1159,26 @@ function DuncansLedgerApp() {
     const openSessions = FOREX_SESSIONS.filter((s) => isSessionOpen(s, utcDec)).map((s) => s.name);
     const closed = journalEntries.filter((e) => e.outcome !== 'OPEN');
     const wins = closed.filter((e) => e.outcome === 'WIN').length;
+    const eatDate = new Date(nowUtc.getTime() + 3 * 3600_000);
+    const eatTime = `${String(eatDate.getUTCHours()).padStart(2, '0')}:${String(eatDate.getUTCMinutes()).padStart(2, '0')} EAT`;
     return {
-      app: 'Aitken Trade',
-      activeView,
+      view: activeView,
       pair: signalAlert.pair,
-      combinedAction: signalAlert.action,
-      headline: signalAlert.headline,
-      buyVotes: signalAlert.buyVotes,
-      sellVotes: signalAlert.sellVotes,
-      suggestedLots: signalAlert.suggestedLots,
-      riskAmount: signalAlert.riskAmount,
-      currency: baseCurrency,
+      action: signalAlert.action,
+      votes: `${signalAlert.buyVotes}B/${signalAlert.sellVotes}S`,
+      lots: signalAlert.suggestedLots,
+      risk: `${signalAlert.riskAmount} ${baseCurrency}`,
       balance: defaultBalance,
-      openSessions,
+      eatTime,
+      sessions: openSessions,
       dataSource: signalAlert.dataSource,
       nextNews: (liveEvents && liveEvents.length > 0 ? liveEvents : ECONOMIC_EVENTS)
-        .slice(0, 3)
+        .slice(0, 2)
         .map((e) => `${e.eventTitle} (${e.currency}) in ${Math.max(0, e.offsetMinutesFromNow)}m`),
-      journalTrades: closed.length,
-      journalWinRatePct: closed.length > 0 ? Number(((wins / closed.length) * 100).toFixed(1)) : 0,
-      modelDetails: signalAlert.votes,
-      horizonBudgets: horizons.map((h) => ({
-        horizon: h.label,
-        status: h.status,
-        tradeRisk: h.tradeRiskAmount,
-        periodCap: h.maxPeriodRiskAmount,
-        reserveSafe: h.reserveSafeAmount,
-      })),
+      journal: `${closed.length} trades, ${closed.length > 0 ? ((wins / closed.length) * 100).toFixed(0) : 0}% WR`,
+      newsPaused: signalAlert.newsPaused,
     };
-  }, [activeView, signalAlert, horizons, baseCurrency, defaultBalance, nowUtc, journalEntries, liveEvents]);
+  }, [activeView, signalAlert, baseCurrency, defaultBalance, nowUtc, journalEntries, liveEvents]);
 
   if (!accessToken) {
     return (

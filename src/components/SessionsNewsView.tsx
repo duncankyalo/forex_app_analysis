@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { Bell, BellOff, AlertCircle } from 'lucide-react';
-import type { EconomicEvent, NewsAlertPref } from '../types/trading';
+import type { EconomicEvent, ForexPair, NewsAlertPref } from '../types/trading';
 import { ECONOMIC_EVENTS, FOREX_SESSIONS, isSessionOpen } from '../lib/forexMath';
+import { PAIR_TRADING_WINDOWS, getPairCurrentSlotRating } from '../lib/globalFactors';
 
 interface SessionsNewsViewProps {
   nowUtc: Date;
@@ -212,6 +213,89 @@ export function SessionsNewsView({
               <span>24</span>
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Best Low-Noise Trading Hours by Currency Pair (EAT / UTC+3) */}
+      <div className="rounded-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#111827] overflow-hidden">
+        <div className="px-6 py-4 border-b border-stone-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
+              Best Low-Noise Hours by Currency Pair (EAT · UTC+3)
+            </h2>
+            <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+              Morning, afternoon, and evening liquidity windows to cut spread drag and avoid noisy whipsaws.
+            </p>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-semibold">
+            Now: {getPairCurrentSlotRating('EUR/USD', nowUtc.getTime()).eatClock}
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="border-b border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-black/20 text-[10px] font-mono uppercase text-stone-500 dark:text-stone-400">
+                <th className="px-4 py-2.5">Pair</th>
+                <th className="px-4 py-2.5">Morning (EAT)</th>
+                <th className="px-4 py-2.5">Afternoon (EAT)</th>
+                <th className="px-4 py-2.5">Evening (EAT)</th>
+                <th className="px-4 py-2.5">Right Now</th>
+                <th className="px-4 py-2.5">Best Window &amp; TF</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-stone-200 dark:divide-white/10">
+              {(Object.keys(PAIR_TRADING_WINDOWS) as ForexPair[]).map((p) => {
+                const w = PAIR_TRADING_WINDOWS[p];
+                const cur = getPairCurrentSlotRating(p, nowUtc.getTime());
+                const badgeCls = (r: 'BEST' | 'GOOD' | 'CHOP' | 'AVOID') =>
+                  r === 'BEST'
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : r === 'GOOD'
+                      ? 'bg-teal-500/10 text-teal-700 dark:text-teal-300 border-teal-500/30'
+                      : r === 'CHOP'
+                        ? 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-500/30'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30';
+                return (
+                  <tr key={p} className="hover:bg-stone-50/60 dark:hover:bg-white/[0.02]">
+                    <td className="px-4 py-2.5 font-mono font-bold text-stone-900 dark:text-stone-100 whitespace-nowrap">
+                      {p}
+                    </td>
+                    <td className="px-4 py-2.5 text-stone-600 dark:text-stone-300">
+                      <span className={`inline-block px-1.5 py-0.5 text-[9px] font-mono font-bold rounded border mr-1.5 ${badgeCls(w.morningRating)}`}>
+                        {w.morningRating}
+                      </span>
+                      <span className="text-[11px]">{w.morningEat}</span>
+                    </td>
+                    <td className="px-4 py-2.5 text-stone-600 dark:text-stone-300">
+                      <span className={`inline-block px-1.5 py-0.5 text-[9px] font-mono font-bold rounded border mr-1.5 ${badgeCls(w.afternoonRating)}`}>
+                        {w.afternoonRating}
+                      </span>
+                      <span className="text-[11px]">{w.afternoonEat}</span>
+                    </td>
+                    <td className="px-4 py-2.5 text-stone-600 dark:text-stone-300">
+                      <span className={`inline-block px-1.5 py-0.5 text-[9px] font-mono font-bold rounded border mr-1.5 ${badgeCls(w.eveningRating)}`}>
+                        {w.eveningRating}
+                      </span>
+                      <span className="text-[11px]">{w.eveningEat}</span>
+                    </td>
+                    <td className="px-4 py-2.5 whitespace-nowrap">
+                      <span className={`inline-block px-2 py-0.5 text-[10px] font-mono font-bold rounded border ${badgeCls(cur.rating)}`}>
+                        {cur.slot} · {cur.rating}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-[11px] text-stone-600 dark:text-stone-300">
+                      <div className="font-mono font-semibold text-stone-900 dark:text-stone-100">
+                        {w.bestWindowEat} · {w.recommendedTf}
+                      </div>
+                      <div className="text-[10px] text-stone-500 dark:text-stone-400">
+                        Avoid {w.avoidWindowEat}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       </div>
 

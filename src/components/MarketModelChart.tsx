@@ -40,7 +40,13 @@ import {
   runKurtosisQualityControl,
 } from '../lib/quantEngine';
 import { type BasicOhlc, computeChartModelSeries } from '../lib/chartModelSeries';
+import {
+  type GlobalFactorsPayload,
+  evaluatePairMacroFactors,
+  fetchGlobalFactors,
+} from '../lib/globalFactors';
 import { EntryShieldPanel } from './EntryShieldPanel';
+import { GlobalFactorsPanel } from './GlobalFactorsPanel';
 
 type ChartStyle = 'candles' | 'line' | 'area';
 type SubChartTab = 'macd_rsi' | 'hmm' | 'garch' | 'ofi';
@@ -171,6 +177,33 @@ export function MarketModelChart({
   const [tfPayloads, setTfPayloads] = useState<Partial<Record<ScalpInterval, LiveScalpPayload>>>({});
   const [tfLoading, setTfLoading] = useState(false);
   const [tfError, setTfError] = useState('');
+  const [globalFactors, setGlobalFactors] = useState<GlobalFactorsPayload | null>(null);
+  const [globalLoading, setGlobalLoading] = useState(false);
+
+  const loadGlobalFactors = useCallback(async (silent = false) => {
+    if (!silent) setGlobalLoading(true);
+    try {
+      const payload = await fetchGlobalFactors();
+      setGlobalFactors(payload);
+    } catch {
+      // retain previous snapshot on transient failure
+    } finally {
+      if (!silent) setGlobalLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGlobalFactors(false);
+    const t = window.setInterval(() => {
+      if (!document.hidden) void loadGlobalFactors(true);
+    }, 120_000);
+    return () => window.clearInterval(t);
+  }, [loadGlobalFactors]);
+
+  const macroEval = useMemo(
+    () => evaluatePairMacroFactors(signalPair, globalFactors),
+    [signalPair, globalFactors],
+  );
 
   const loadInterval = useCallback(async (pair: ForexPair, iv: ScalpInterval, silent = false) => {
     if (!silent) setTfLoading(true);
@@ -247,18 +280,18 @@ export function MarketModelChart({
     };
   }, [signalPair, interval]);
 
-  // Compute categorized 8-model predictions across 5m / 15m / 1h / 4h (plus active if 1m)
+  // Compute categorized 18-model (12 quant + 6 world macro/news) predictions across all timeframes
   const matrixSignals = useMemo(() => {
     const out: Partial<Record<ScalpInterval, ScalpSignalResult>> = {};
     for (const { id } of ALL_INTERVALS) {
       const payload = tfPayloads[id];
       if (payload && payload.pair === signalPair && payload.bars.length >= 25) {
-        const res = computeScalpSignal(signalPair, id, payload.bars, payload.marketClosed);
+        const res = computeScalpSignal(signalPair, id, payload.bars, payload.marketClosed, macroEval);
         if (res) out[id] = res;
       }
     }
     return out;
-  }, [tfPayloads, signalPair]);
+  }, [tfPayloads, signalPair, macroEval]);
 
   const activePayload =
     tfPayloads[interval]?.pair === signalPair ? tfPayloads[interval] ?? null : null;
@@ -568,7 +601,7 @@ export function MarketModelChart({
             )}
           </div>
           <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
-            Compare real-candle 12-model predictions (net of Standard account spreads) from minutes to hours, weeks, and months.
+            Compare live-candle {macroEval ? '18-model (12 quant + 6 world macro/news)' : '12-model'} predictions (net of Standard spreads) from minutes to months.
           </p>
         </div>
 
@@ -680,7 +713,7 @@ export function MarketModelChart({
           </div>
         ) : !activeSignal ? (
           <div className="text-xs text-stone-500 dark:text-stone-400 font-mono">
-            Training walk-forward GBDT &amp; evaluating 12 models on {signalPair} ({interval})...
+            Training walk-forward GBDT &amp; evaluating {macroEval ? '18' : '12'} models on {signalPair} ({interval})...
           </div>
         ) : (
           <>
@@ -754,6 +787,14 @@ export function MarketModelChart({
               signal={activeSignal}
               matrixSignals={matrixSignals}
               marketClosed={Boolean(activePayload?.marketClosed)}
+            />
+
+            <GlobalFactorsPanel
+              pair={signalPair}
+              data={globalFactors}
+              evaluation={macroEval}
+              loading={globalLoading}
+              onRefresh={() => void loadGlobalFactors(false)}
             />
 
             {/* Advanced Quant & ML Lab (Walk-Forward GBDT · HMM · GARCH(1,1) · OFI Proxy) */}

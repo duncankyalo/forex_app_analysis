@@ -2,6 +2,7 @@ import type { ForexPair } from '../types/trading';
 import { PAIR_SPECS } from './forexMath';
 import type { ScalpBar, ScalpInterval } from './liveMarket';
 import { type AdvancedQuantBundle, runAdvancedQuantModels } from './advancedQuantModels';
+import type { PairMacroEvaluation } from './globalFactors';
 
 export interface ScalpRuleCheck {
   id:
@@ -16,7 +17,13 @@ export interface ScalpRuleCheck {
     | 'gbdt'
     | 'hmm'
     | 'garch'
-    | 'ofi';
+    | 'ofi'
+    | 'dxy'
+    | 'yields'
+    | 'risk'
+    | 'commodity'
+    | 'news'
+    | 'carry';
   label: string;
   vote: 'BUY' | 'SELL' | 'WAIT';
   detail: string;
@@ -459,6 +466,7 @@ export function computeScalpSignal(
   interval: ScalpInterval,
   bars: ScalpBar[],
   marketClosed = false,
+  macro?: PairMacroEvaluation | null,
 ): ScalpSignalResult | null {
   if (bars.length < 25) return null;
   const spec = PAIR_SPECS[pair];
@@ -532,6 +540,15 @@ export function computeScalpSignal(
   // GARCH(1,1) is strictly a risk/volatility gate & sizing scalar — never fakes a directional BUY/SELL vote
   const garchVote: 'BUY' | 'SELL' | 'WAIT' = 'WAIT';
 
+  const macroRules: ScalpRuleCheck[] = macro
+    ? macro.votes.map((v) => ({
+        id: v.id,
+        label: v.label,
+        vote: v.vote,
+        detail: v.detail,
+      }))
+    : [];
+
   const combinedRules: ScalpRuleCheck[] = [
     ...current.rules,
     {
@@ -560,16 +577,20 @@ export function computeScalpSignal(
       vote: advanced.ofi.vote,
       detail: advanced.ofi.detail,
     },
+    ...macroRules,
   ];
 
   const buyVotes = combinedRules.filter((r) => r.vote === 'BUY').length;
   const sellVotes = combinedRules.filter((r) => r.vote === 'SELL').length;
+  const totalModels = combinedRules.length;
+  const newsBlocked = Boolean(macro?.eventBlackout.blocked);
 
   let action: 'BUY' | 'SELL' | 'WAIT' = 'WAIT';
-  if (!marketClosed && !current.spreadBlocked && !advanced.garch.blocked) {
-    // Require clear majority across 11 directional models (+ GARCH risk pass + spread pass)
-    if (buyVotes >= 6 && buyVotes >= sellVotes + 3 && current.rsiVal <= 76) action = 'BUY';
-    else if (sellVotes >= 6 && sellVotes >= buyVotes + 3 && current.rsiVal >= 24) action = 'SELL';
+  if (!marketClosed && !newsBlocked && !current.spreadBlocked && !advanced.garch.blocked) {
+    const minVotes = macro ? 8 : 6;
+    const minLead = macro ? 4 : 3;
+    if (buyVotes >= minVotes && buyVotes >= sellVotes + minLead && current.rsiVal <= 76) action = 'BUY';
+    else if (sellVotes >= minVotes && sellVotes >= buyVotes + minLead && current.rsiVal >= 24) action = 'SELL';
   }
 
   // Volatility-adjusted stop loss: widen slightly if GARCH(1,1) sees clustering volatility
@@ -585,16 +606,20 @@ export function computeScalpSignal(
   );
 
   const alignedVotes = Math.max(buyVotes, sellVotes);
+  const highBar = macro ? 13 : 10;
   const confidenceLabel: ScalpSignalResult['confidenceLabel'] =
-    action === 'WAIT' ? 'LOW' : alignedVotes >= 10 && hitRatePct >= 55 ? 'HIGH' : 'MODERATE';
+    action === 'WAIT' ? 'LOW' : alignedVotes >= highBar && hitRatePct >= 55 ? 'HIGH' : 'MODERATE';
 
   let headline = `${interval.toUpperCase()} WAIT on ${pair}`;
-  let reason = `${buyVotes} bullish vs ${sellVotes} bearish across 12 models. Staying flat avoids low-conviction chop.`;
+  let reason = `${buyVotes} bullish vs ${sellVotes} bearish across ${totalModels} models. Staying flat avoids low-conviction chop.`;
 
   if (marketClosed) {
     headline = `MARKET CLOSED — WAIT on ${pair}`;
     reason =
       'Latest bar is stale (weekend or session break). Signals resume automatically once live ticks reopen.';
+  } else if (newsBlocked && macro) {
+    headline = `HIGH-IMPACT NEWS GUARD — WAIT on ${pair}`;
+    reason = `${macro.eventBlackout.reason} Waiting until post-release volatility settles protects against spread spikes.`;
   } else if (advanced.garch.blocked) {
     headline = `GARCH VOLATILITY GUARD — WAIT on ${pair}`;
     reason = `Conditional volatility is ${advanced.garch.volRatio.toFixed(2)}× long-run (${advanced.garch.volPercentile}th pct). Cut size to ${advanced.garch.sizeMultiplier.toFixed(2)}× or wait for calm.`;
@@ -602,11 +627,11 @@ export function computeScalpSignal(
     headline = `SPREAD / CHOP GUARD — WAIT on ${pair}`;
     reason = `Typical spread consumes ${current.spreadToTargetPct}% of the ${tpPips}p target. Wait for larger movement.`;
   } else if (action === 'BUY') {
-    headline = `${interval.toUpperCase()} BUY setup on ${pair} (${buyVotes}/12 models aligned)`;
-    reason = `GBDT P(up) ${advanced.gbdt.probUp}%, HMM ${advanced.hmm.regime}, OFI ${advanced.ofi.netImbalance >= 0 ? '+' : ''}${advanced.ofi.netImbalance}%. Suggested GARCH size ${advanced.garch.sizeMultiplier.toFixed(2)}× with ${slPips}p stop.`;
+    headline = `${interval.toUpperCase()} BUY setup on ${pair} (${buyVotes}/${totalModels} models aligned)`;
+    reason = `GBDT P(up) ${advanced.gbdt.probUp}%, HMM ${advanced.hmm.regime}, OFI ${advanced.ofi.netImbalance >= 0 ? '+' : ''}${advanced.ofi.netImbalance}%${macro ? `, Macro ${macro.netBias}` : ''}. Suggested GARCH size ${advanced.garch.sizeMultiplier.toFixed(2)}× with ${slPips}p stop.`;
   } else if (action === 'SELL') {
-    headline = `${interval.toUpperCase()} SELL setup on ${pair} (${sellVotes}/12 models aligned)`;
-    reason = `GBDT P(up) ${advanced.gbdt.probUp}%, HMM ${advanced.hmm.regime}, OFI ${advanced.ofi.netImbalance >= 0 ? '+' : ''}${advanced.ofi.netImbalance}%. Suggested GARCH size ${advanced.garch.sizeMultiplier.toFixed(2)}× with ${slPips}p stop.`;
+    headline = `${interval.toUpperCase()} SELL setup on ${pair} (${sellVotes}/${totalModels} models aligned)`;
+    reason = `GBDT P(up) ${advanced.gbdt.probUp}%, HMM ${advanced.hmm.regime}, OFI ${advanced.ofi.netImbalance >= 0 ? '+' : ''}${advanced.ofi.netImbalance}%${macro ? `, Macro ${macro.netBias}` : ''}. Suggested GARCH size ${advanced.garch.sizeMultiplier.toFixed(2)}× with ${slPips}p stop.`;
   }
 
   return {

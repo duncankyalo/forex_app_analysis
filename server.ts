@@ -277,10 +277,11 @@ app.post('/api/assistant', async (req, res) => {
       return;
     }
 
-    const { message, history, context } = req.body as {
+    const { message, history, context, stream: wantStream } = req.body as {
       message?: string;
       history?: ChatMessageInput[];
       context?: Record<string, unknown>;
+      stream?: boolean;
     };
 
     const userMessage = typeof message === 'string' ? message.trim() : '';
@@ -295,25 +296,67 @@ app.post('/api/assistant', async (req, res) => {
 
     const safeHistory = Array.isArray(history)
       ? history
-          .slice(-6)
+          .slice(-4)
           .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.text === 'string')
-          .map((h) => `${h.role === 'user' ? 'User' : 'Helper'}: ${h.text.slice(0, 600)}`)
+          .map((h) => `${h.role === 'user' ? 'User' : 'Duncan'}: ${h.text.slice(0, 320)}`)
           .join('\n')
       : '';
 
-    const systemInstruction = `You are Duncan, the concise trading guide inside Aitken Trade, a forex simulation, risk calculator, and quantitative research app.
+    const systemInstruction = `You are Duncan, the fast, concise trading guide inside Aitken Trade (forex simulation, risk calculator, and quantitative research app).
 Rules:
-- Introduce yourself as Duncan if asked who you are.
-- Keep answers short, practical, plain English (2-5 crisp bullet points or 1 short paragraph).
-- Reference the live workspace context provided below (pair, combined signal, model votes, risk size, upcoming news, journal metrics).
-- Be completely honest: Aitken Trade is NOT connected to a live broker and CANNOT execute real-money orders automatically. Remind the user to confirm manually on their broker (demo first) when asked to execute live trades.
-- Never promise guaranteed wins or financial returns. Always emphasize stop-loss discipline, position sizing, and avoiding high-impact news spikes.`;
+- Keep answers crisp and plain English (2-4 short bullets or 1 short paragraph).
+- Reference live workspace context (pair, signal, macro/news bias, risk size, optimal EAT trading hours, upcoming news).
+- Be honest: Aitken Trade is NOT connected to a live broker and cannot place real orders automatically. Remind users to confirm manually and use stop losses.
+- Never promise guaranteed wins or exact predictions.`;
 
-    const contextSummary = context ? JSON.stringify(context).slice(0, 2500) : '{}';
-    const promptInput = `Workspace Context:\n${contextSummary}\n\n${safeHistory ? `Recent conversation:\n${safeHistory}\n\n` : ''}User: ${userMessage}`;
+    const contextSummary = context ? JSON.stringify(context).slice(0, 1200) : '{}';
+    const promptInput = `Context: ${contextSummary}\n${safeHistory ? `History:\n${safeHistory}\n` : ''}User: ${userMessage}`;
+
+    const useSse = Boolean(wantStream || req.headers.accept?.includes('text/event-stream'));
+
+    if (useSse) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      let closed = false;
+      res.on('close', () => {
+        if (!res.writableEnded) closed = true;
+      });
+
+      const stream = await ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: promptInput,
+        system_instruction: systemInstruction,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        stream: true,
+        store: false,
+      });
+
+      let emitted = false;
+      for await (const event of stream) {
+        if (closed) break;
+        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+          emitted = true;
+          res.write(`data: ${JSON.stringify({ delta: event.delta.text })}\n\n`);
+        }
+      }
+      if (!closed) {
+        if (!emitted) {
+          res.write(`data: ${JSON.stringify({ error: 'Assistant returned an empty response.' })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+        }
+        res.end();
+      }
+      return;
+    }
 
     const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
+      model: 'gemini-3.5-flash-lite',
       input: promptInput,
       system_instruction: systemInstruction,
       generation_config: {
@@ -331,8 +374,18 @@ Rules:
     res.json({ reply });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unexpected assistant error.';
-    const status = msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') ? 403 : msg.includes('RESOURCE_EXHAUSTED') ? 429 : 500;
+    const status =
+      msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')
+        ? 403
+        : msg.includes('RESOURCE_EXHAUSTED')
+          ? 429
+          : 500;
     console.error('Assistant API error:', msg);
+    if (res.headersSent) {
+      res.write(`data: ${JSON.stringify({ error: msg })}\n\n`);
+      res.end();
+      return;
+    }
     res.status(status).json({ error: msg });
   }
 });
@@ -1092,6 +1145,380 @@ app.get('/api/news-calendar', async (req, res) => {
       return;
     }
     sendCachedEntry(req, res, buildRateLimitedNewsFallback(502, 120), 60);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Live Global Macro Factors & Financial News Sentiment Engine
+// ---------------------------------------------------------------------------
+const MACRO_BENCHMARKS: Array<{
+  key: string;
+  symbol: string;
+  label: string;
+  category: 'dollar' | 'yield' | 'risk' | 'equity' | 'commodity';
+  decimals: number;
+  unit?: string;
+}> = [
+  { key: 'dxy', symbol: 'DX-Y.NYB', label: 'US Dollar Index (DXY)', category: 'dollar', decimals: 2 },
+  { key: 'us3m', symbol: '^IRX', label: 'US 3M T-Bill Yield', category: 'yield', decimals: 2, unit: '%' },
+  { key: 'us10y', symbol: '^TNX', label: 'US 10Y Treasury Yield', category: 'yield', decimals: 2, unit: '%' },
+  { key: 'us30y', symbol: '^TYX', label: 'US 30Y Bond Yield', category: 'yield', decimals: 2, unit: '%' },
+  { key: 'vix', symbol: '^VIX', label: 'CBOE Fear Index (VIX)', category: 'risk', decimals: 2 },
+  { key: 'sp500', symbol: '^GSPC', label: 'S&P 500 Futures/Cash', category: 'equity', decimals: 1 },
+  { key: 'stoxx50', symbol: '^STOXX50E', label: 'Euro Stoxx 50', category: 'equity', decimals: 1 },
+  { key: 'nikkei', symbol: '^N225', label: 'Nikkei 225', category: 'equity', decimals: 0 },
+  { key: 'oil', symbol: 'CL=F', label: 'WTI Crude Oil', category: 'commodity', decimals: 2, unit: '$' },
+  { key: 'gold', symbol: 'GC=F', label: 'Gold Futures', category: 'commodity', decimals: 1, unit: '$' },
+  { key: 'silver', symbol: 'SI=F', label: 'Silver Futures', category: 'commodity', decimals: 2, unit: '$' },
+  { key: 'copper', symbol: 'HG=F', label: 'Copper Futures', category: 'commodity', decimals: 2, unit: '$' },
+];
+
+const GLOBAL_FACTORS_TTL_MS = 2 * 60_000;
+const GLOBAL_NEWS_TTL_MS = 8 * 60_000;
+let globalFactorsCache: CachedEntry | null = null;
+let globalFactorsInFlight: Promise<CachedEntry> | null = null;
+let cachedHeadlines: Array<{
+  title: string;
+  source: string;
+  publishedAt: string;
+  link: string;
+  sentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  sentimentScore: number;
+  currencies: string[];
+}> = [];
+let cachedHeadlinesTs = 0;
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/<[^>]+>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const BULLISH_TERMS = [
+  'surge', 'surges', 'rally', 'rallies', 'rises', 'rise', 'gain', 'gains', 'jump', 'jumps',
+  'climb', 'climbs', 'soar', 'soars', 'boost', 'hawkish', 'hike', 'beats', 'strong', 'stronger',
+  'record high', 'rebound', 'breakout', 'bullish', 'support', 'upgrade', 'optimism',
+];
+const BEARISH_TERMS = [
+  'drop', 'drops', 'fall', 'falls', 'plunge', 'plunges', 'slide', 'slides', 'slump', 'slumps',
+  'tumble', 'tumbles', 'sink', 'sinks', 'decline', 'weak', 'weaker', 'dovish', 'cut', 'cuts',
+  'recession', 'tariff', 'war', 'crisis', 'crash', 'selloff', 'sell-off', 'miss', 'misses',
+  'fears', 'fear', 'bearish', 'warning', 'inflation spike', 'risk-off', 'tension', 'conflict',
+];
+
+const CURRENCY_KEYWORDS: Record<string, string[]> = {
+  USD: ['dollar', 'usd', 'fed', 'federal reserve', 'powell', 'fomc', 'treasury', 'payroll', 'nfp', 'u.s.', 'us cpi', 'us inflation'],
+  EUR: ['euro', 'eur', 'ecb', 'lagarde', 'eurozone', 'germany', 'german', 'france'],
+  GBP: ['pound', 'sterling', 'gbp', 'boe', 'bank of england', 'uk ', 'britain', 'british'],
+  JPY: ['yen', 'jpy', 'boj', 'bank of japan', 'tokyo', 'japan', 'japanese', 'ueda'],
+  AUD: ['aussie', 'aud', 'rba', 'australia', 'australian', 'china', 'copper', 'iron ore'],
+  CAD: ['loonie', 'cad', 'boc', 'bank of canada', 'canada', 'canadian', 'crude', 'oil', 'opec'],
+  CHF: ['franc', 'chf', 'snb', 'swiss', 'switzerland'],
+  XAU: ['gold', 'xau', 'bullion', 'safe haven', 'safe-haven', 'precious metal'],
+};
+
+function scoreHeadline(title: string): {
+  sentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  sentimentScore: number;
+  currencies: string[];
+} {
+  const lower = title.toLowerCase();
+  let score = 0;
+  for (const w of BULLISH_TERMS) if (lower.includes(w)) score += 1;
+  for (const w of BEARISH_TERMS) if (lower.includes(w)) score -= 1;
+  const clamped = Math.max(-3, Math.min(3, score));
+  const sentiment = clamped > 0 ? 'BULLISH' : clamped < 0 ? 'BEARISH' : 'NEUTRAL';
+  const currencies: string[] = [];
+  for (const [ccy, kws] of Object.entries(CURRENCY_KEYWORDS)) {
+    if (kws.some((k) => lower.includes(k))) currencies.push(ccy);
+  }
+  return { sentiment, sentimentScore: clamped, currencies };
+}
+
+function parseRssItems(xml: string, fallbackSource: string, maxItems: number) {
+  const items: typeof cachedHeadlines = [];
+  const itemMatches = xml.match(/<item[\s\S]*?<\/item>/gi) ?? [];
+  for (const block of itemMatches) {
+    if (items.length >= maxItems) break;
+    const titleRaw = block.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '';
+    const linkRaw = block.match(/<link[^>]*>([\s\S]*?)<\/link>/i)?.[1] ?? '';
+    const pubRaw = block.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] ?? '';
+    const srcRaw = block.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] ?? fallbackSource;
+    const title = decodeXmlEntities(titleRaw).replace(/\s+-\s+[^-]{2,40}$/, '');
+    if (!title || title.length < 12) continue;
+    const link = decodeXmlEntities(linkRaw);
+    const safeLink = link.startsWith('https://') || link.startsWith('http://') ? link : '';
+    const source = decodeXmlEntities(srcRaw) || fallbackSource;
+    const parsedTime = pubRaw ? Date.parse(decodeXmlEntities(pubRaw)) : NaN;
+    const publishedAt = Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : new Date().toISOString();
+    const scored = scoreHeadline(title);
+    items.push({
+      title: title.slice(0, 180),
+      source: source.slice(0, 40),
+      publishedAt,
+      link: safeLink,
+      ...scored,
+    });
+  }
+  return items;
+}
+
+async function fetchGlobalHeadlines(): Promise<typeof cachedHeadlines> {
+  if (cachedHeadlines.length > 0 && Date.now() - cachedHeadlinesTs < GLOBAL_NEWS_TTL_MS) {
+    return cachedHeadlines;
+  }
+  const feeds = [
+    {
+      url: 'https://news.google.com/rss/search?q=(forex+OR+USD+OR+EUR+OR+GBP+OR+JPY+OR+gold+OR+Fed+OR+ECB+OR+oil)+when:1d&hl=en-US&gl=US&ceid=US:en',
+      source: 'Google News',
+    },
+    {
+      url: 'https://feeds.content.dowjones.io/public/rss/mw_topstories',
+      source: 'MarketWatch',
+    },
+  ];
+  const results = await Promise.allSettled(
+    feeds.map(async (f) => {
+      const r = await fetch(f.url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AitkenTrade/1.0)', Accept: 'application/rss+xml, text/xml' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!r.ok) throw new Error(`RSS ${f.source} returned ${r.status}`);
+      const xml = await r.text();
+      return parseRssItems(xml, f.source, 8);
+    }),
+  );
+  const seen = new Set<string>();
+  const merged: typeof cachedHeadlines = [];
+  for (const res of results) {
+    if (res.status !== 'fulfilled') continue;
+    for (const item of res.value) {
+      const key = item.title.toLowerCase().slice(0, 48);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  merged.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+  const macroRelevant = merged.filter(
+    (h) =>
+      h.currencies.length > 0 ||
+      /\b(rate|inflation|cpi|gdp|bond|yield|tariff|central bank|treasury|market|stocks|forex|currency)\b/i.test(
+        h.title,
+      ),
+  );
+  const chosen = macroRelevant.length >= 4 ? macroRelevant : merged;
+  if (chosen.length > 0) {
+    cachedHeadlines = chosen.slice(0, 12);
+    cachedHeadlinesTs = Date.now();
+  }
+  return cachedHeadlines;
+}
+
+async function fetchGlobalFactors(): Promise<CachedEntry> {
+  if (globalFactorsInFlight) return globalFactorsInFlight;
+  globalFactorsInFlight = (async () => {
+    const [benchSettled, headlines] = await Promise.all([
+      Promise.allSettled(
+        MACRO_BENCHMARKS.map(async (b) => {
+          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(b.symbol)}?range=5d&interval=1h`;
+          const r = await fetch(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AitkenTrade/1.0)' },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (!r.ok) throw new Error(`${b.symbol} HTTP ${r.status}`);
+          const json = (await r.json()) as {
+            chart?: {
+              result?: Array<{
+                meta?: { regularMarketPrice?: number; chartPreviousClose?: number };
+                indicators?: { quote?: Array<{ close?: Array<number | null> }> };
+              }>;
+            };
+          };
+          const res0 = json?.chart?.result?.[0];
+          const closes = (res0?.indicators?.quote?.[0]?.close ?? []).filter(
+            (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
+          );
+          if (closes.length < 2) throw new Error(`${b.symbol} empty`);
+          const last = res0?.meta?.regularMarketPrice ?? closes[closes.length - 1];
+          const prev24Idx = Math.max(0, closes.length - 25);
+          const prev24 = closes[prev24Idx];
+          const prev5d = closes[0];
+          const change24hPct = prev24 > 0 ? ((last - prev24) / prev24) * 100 : 0;
+          const change5dPct = prev5d > 0 ? ((last - prev5d) / prev5d) * 100 : 0;
+          const change24hAbs = last - prev24;
+          return {
+            key: b.key,
+            symbol: b.symbol,
+            label: b.label,
+            category: b.category,
+            price: Number(last.toFixed(b.decimals)),
+            unit: b.unit ?? '',
+            change24hPct: Number(change24hPct.toFixed(2)),
+            change5dPct: Number(change5dPct.toFixed(2)),
+            change24hAbs: Number(change24hAbs.toFixed(b.decimals + 1)),
+            direction: change24hPct > 0.12 ? 'UP' : change24hPct < -0.12 ? 'DOWN' : 'FLAT',
+          };
+        }),
+      ),
+      fetchGlobalHeadlines().catch(() => cachedHeadlines),
+    ]);
+
+    const benchmarks: Record<
+      string,
+      {
+        key: string;
+        symbol: string;
+        label: string;
+        category: string;
+        price: number;
+        unit: string;
+        change24hPct: number;
+        change5dPct: number;
+        change24hAbs: number;
+        direction: 'UP' | 'DOWN' | 'FLAT';
+      }
+    > = {};
+    for (const s of benchSettled) {
+      if (s.status === 'fulfilled') benchmarks[s.value.key] = s.value as typeof benchmarks[string];
+    }
+
+    const dxy = benchmarks.dxy;
+    const us10y = benchmarks.us10y;
+    const us3m = benchmarks.us3m;
+    const vix = benchmarks.vix;
+    const sp500 = benchmarks.sp500;
+    const stoxx = benchmarks.stoxx50;
+    const nikkei = benchmarks.nikkei;
+    const gold = benchmarks.gold;
+    const silver = benchmarks.silver;
+
+    const yieldCurveSpreadBps =
+      us10y && us3m ? Math.round((us10y.price - us3m.price) * 100) : null;
+    const us10yDeltaBps24h = us10y ? Math.round(us10y.change24hAbs * 100) : 0;
+    const goldSilverRatio =
+      gold && silver && silver.price > 0 ? Number((gold.price / silver.price).toFixed(1)) : null;
+
+    let riskScore = 0;
+    if (vix) {
+      if (vix.price >= 22 || vix.change24hPct >= 8) riskScore -= 2;
+      else if (vix.price <= 16.5 && vix.change24hPct <= 2) riskScore += 1;
+    }
+    const eqAvg = [sp500?.change24hPct, stoxx?.change24hPct, nikkei?.change24hPct].filter(
+      (x): x is number => typeof x === 'number',
+    );
+    if (eqAvg.length > 0) {
+      const avg = eqAvg.reduce((a, b) => a + b, 0) / eqAvg.length;
+      if (avg >= 0.35) riskScore += 1;
+      else if (avg <= -0.45) riskScore -= 1;
+    }
+    const riskRegime = riskScore >= 1 ? 'RISK_ON' : riskScore <= -1 ? 'RISK_OFF' : 'MIXED';
+
+    // Aggregate currency sentiment from live headlines
+    const currencySentiment: Record<string, { score: number; count: number }> = {};
+    for (const h of headlines) {
+      for (const ccy of h.currencies) {
+        if (!currencySentiment[ccy]) currencySentiment[ccy] = { score: 0, count: 0 };
+        currencySentiment[ccy].score += h.sentimentScore;
+        currencySentiment[ccy].count += 1;
+      }
+    }
+
+    // Reuse cached economic calendar events for imminent event blackout awareness
+    let upcomingHighImpact: Array<{ eventTitle: string; currency: string; offsetMinutesFromNow: number }> = [];
+    if (newsCache) {
+      try {
+        const parsed = JSON.parse(newsCache.json.toString('utf8')) as {
+          events?: Array<{ eventTitle?: string; currency?: string; impact?: string; offsetMinutesFromNow?: number }>;
+        };
+        upcomingHighImpact = (parsed.events ?? [])
+          .filter(
+            (e) =>
+              e.impact === 'HIGH' &&
+              typeof e.offsetMinutesFromNow === 'number' &&
+              e.offsetMinutesFromNow >= -30 &&
+              e.offsetMinutesFromNow <= 24 * 60,
+          )
+          .slice(0, 8)
+          .map((e) => ({
+            eventTitle: e.eventTitle || 'High-Impact Release',
+            currency: e.currency || 'USD',
+            offsetMinutesFromNow: e.offsetMinutesFromNow ?? 0,
+          }));
+      } catch {
+        upcomingHighImpact = [];
+      }
+    }
+
+    const payload = {
+      isLive: Object.keys(benchmarks).length >= 6,
+      updatedAt: new Date().toISOString(),
+      source: 'Yahoo Finance Intermarket + Google News / MarketWatch RSS',
+      benchmarkCount: Object.keys(benchmarks).length,
+      benchmarks,
+      derived: {
+        dxyBias: dxy
+          ? dxy.change24hPct >= 0.18
+            ? 'USD_STRONG'
+            : dxy.change24hPct <= -0.18
+              ? 'USD_WEAK'
+              : 'NEUTRAL'
+          : 'NEUTRAL',
+        yieldCurveSpreadBps,
+        us10yDeltaBps24h,
+        riskRegime,
+        goldSilverRatio,
+      },
+      headlines,
+      currencySentiment,
+      upcomingHighImpact,
+    };
+
+    const entry = buildCachedEntry(payload);
+    globalFactorsCache = entry;
+    return entry;
+  })().finally(() => {
+    globalFactorsInFlight = null;
+  });
+  return globalFactorsInFlight;
+}
+
+app.get('/api/global-factors', async (req, res) => {
+  try {
+    if (globalFactorsCache) {
+      const age = Date.now() - globalFactorsCache.ts;
+      sendCachedEntry(req, res, globalFactorsCache, 60);
+      if (age >= GLOBAL_FACTORS_TTL_MS && !globalFactorsInFlight) {
+        void fetchGlobalFactors().catch(() => {
+          // retain stale cache on transient network issue
+        });
+      }
+      return;
+    }
+    const entry = await fetchGlobalFactors();
+    sendCachedEntry(req, res, entry, 60);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unexpected global factors error.';
+    if (globalFactorsCache) {
+      sendCachedEntry(req, res, globalFactorsCache, 30);
+      return;
+    }
+    res.status(502).json({ error: msg });
   }
 });
 
