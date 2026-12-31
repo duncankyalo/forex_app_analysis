@@ -128,11 +128,6 @@ export const Sidebar = memo(function Sidebar({
                   <Icon className="w-4 h-4 shrink-0" />
                   <span className="truncate">{label}</span>
                 </span>
-                {id === 'bot' && isBotRunning && (
-                  <span className="text-[11px] font-mono font-medium text-amber-600 dark:text-amber-400">
-                    Demo
-                  </span>
-                )}
               </button>
             );
           })}

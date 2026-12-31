@@ -47,6 +47,9 @@ import {
 } from '../lib/globalFactors';
 import { EntryShieldPanel } from './EntryShieldPanel';
 import { GlobalFactorsPanel } from './GlobalFactorsPanel';
+import { CandleLifecycleTimer } from './CandleLifecycleTimer';
+import { evaluateEntryShield, evaluateMarketSession } from '../lib/entryShield';
+import { type VolLiqAssessment, assessVolatilityAndLiquidity } from '../lib/volatilityLiquidity';
 
 type ChartStyle = 'candles' | 'line' | 'area';
 type SubChartTab = 'macd_rsi' | 'hmm' | 'garch' | 'ofi';
@@ -72,6 +75,7 @@ interface MarketModelChartProps {
   stopLoss: number;
   takeProfit: number;
   isBotRunning: boolean;
+  onVolLiqChange?: (assessment: VolLiqAssessment | null) => void;
 }
 
 interface ChartRow {
@@ -161,6 +165,7 @@ export function MarketModelChart({
   stopLoss,
   takeProfit,
   isBotRunning,
+  onVolLiqChange,
 }: MarketModelChartProps) {
   const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
   const [interval, setInterval] = useState<ScalpInterval>('15m');
@@ -296,6 +301,42 @@ export function MarketModelChart({
   const activePayload =
     tfPayloads[interval]?.pair === signalPair ? tfPayloads[interval] ?? null : null;
   const activeSignal = matrixSignals[interval] ?? null;
+
+  const volLiq = useMemo(() => {
+    if (!activeSignal) return null;
+    const marketClosed = Boolean(activePayload?.marketClosed);
+    const session = evaluateMarketSession(Date.now(), marketClosed);
+    return assessVolatilityAndLiquidity({
+      pair: signalPair,
+      signal: activeSignal,
+      session,
+      marketClosed,
+    });
+  }, [activeSignal, activePayload?.marketClosed, signalPair]);
+
+  useEffect(() => {
+    if (onVolLiqChange) onVolLiqChange(volLiq);
+  }, [onVolLiqChange, volLiq]);
+
+  const shieldLevels = useMemo(() => {
+    if (!activeSignal) return null;
+    const ev = evaluateEntryShield({
+      pair: signalPair,
+      interval,
+      signal: activeSignal,
+      matrixSignals,
+      nowMs: Date.now(),
+      marketClosed: Boolean(activePayload?.marketClosed),
+      stabilitySeconds: 60,
+      requiredStabilitySeconds: 60,
+      cooldownSecondsLeft: 0,
+    });
+    return {
+      pullbackLimitPrice: ev.pullbackLimitPrice,
+      confirmStopPrice: ev.confirmStopPrice,
+      breakEvenPrice: ev.breakEvenPrice,
+    };
+  }, [activeSignal, signalPair, interval, matrixSignals, activePayload?.marketClosed]);
 
   const activeEntry = activeSignal ? activeSignal.entryPrice : signalAlert.entryPrice;
   const activeStopLoss = activeSignal ? activeSignal.stopLoss : stopLoss;
@@ -552,7 +593,7 @@ export function MarketModelChart({
       ? [
           {
             id: 'trades',
-            label: 'Paper Fills',
+            label: 'Fills',
             color: 'bg-rose-500',
             active: showTrades,
             toggle: () => setShowTrades((v) => !v),
@@ -577,7 +618,7 @@ export function MarketModelChart({
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Activity className="w-4 h-4 text-emerald-500 shrink-0" />
             <h2 className="text-base font-semibold text-stone-900 dark:text-stone-100">
-              {signalPair} Multi-Timeframe Chart &amp; 12-Model Signals
+              {signalPair} Multi-Timeframe Chart &amp; {macroEval ? '18' : '12'}-Model Signals
             </h2>
             <span aria-hidden="true" className="text-stone-300 dark:text-white/20">·</span>
             <span
@@ -591,14 +632,6 @@ export function MarketModelChart({
             >
               {badgeText}
             </span>
-            {!isBotRunning && (
-              <>
-                <span aria-hidden="true" className="text-stone-300 dark:text-white/20">·</span>
-                <span className="font-mono text-[11px] text-stone-500 dark:text-stone-400">
-                  Demo bot paused
-                </span>
-              </>
-            )}
           </div>
           <p className="text-xs text-stone-500 dark:text-stone-400 mt-1">
             Compare live-candle {macroEval ? '18-model (12 quant + 6 world macro/news)' : '12-model'} predictions (net of Standard spreads) from minutes to months.
@@ -653,6 +686,12 @@ export function MarketModelChart({
           </button>
         </div>
       </div>
+
+      {/* Live Candle Forming → Closing → Diminishing Timer */}
+      <CandleLifecycleTimer
+        interval={interval}
+        marketClosed={Boolean(activePayload?.marketClosed)}
+      />
 
       {/* Categorized Multi-Horizon Prediction Matrix (Minutes → Hours → Weeks → Months) */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-1">
@@ -1185,6 +1224,31 @@ export function MarketModelChart({
                   strokeDasharray="4 4"
                   label={{ value: 'SL', position: 'insideBottomRight', fill: '#F43F5E', fontSize: 10 }}
                 />
+                {shieldLevels && (
+                  <>
+                    <ReferenceLine
+                      y={shieldLevels.pullbackLimitPrice}
+                      stroke="#D97706"
+                      strokeDasharray="5 3"
+                      strokeOpacity={0.85}
+                      label={{ value: 'Limit', position: 'insideTopLeft', fill: '#D97706', fontSize: 10 }}
+                    />
+                    <ReferenceLine
+                      y={shieldLevels.confirmStopPrice}
+                      stroke="#0D9488"
+                      strokeDasharray="4 3"
+                      strokeOpacity={0.85}
+                      label={{ value: 'Stop', position: 'insideBottomLeft', fill: '#0D9488', fontSize: 10 }}
+                    />
+                    <ReferenceLine
+                      y={shieldLevels.breakEvenPrice}
+                      stroke="#059669"
+                      strokeDasharray="2 3"
+                      strokeOpacity={0.85}
+                      label={{ value: 'BE', position: 'insideTopLeft', fill: '#059669', fontSize: 10 }}
+                    />
+                  </>
+                )}
               </>
             )}
 
@@ -1469,7 +1533,7 @@ export function MarketModelChart({
                 <th className="py-1.5 pr-3 font-medium">Lots</th>
                 <th className="py-1.5 pr-3 font-medium">Entry</th>
                 <th className="py-1.5 pr-3 font-medium">SL / TP</th>
-                <th className="py-1.5 font-medium text-right">Paper P&amp;L</th>
+                <th className="py-1.5 font-medium text-right">P&amp;L</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-200 dark:divide-white/10 font-mono tabular-nums">

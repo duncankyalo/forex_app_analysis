@@ -789,14 +789,14 @@ const SCALP_INTERVAL_CONFIG: Record<
   string,
   { upstreamInterval: string; range: string; ttlMs: number; aggregate4h?: boolean; labelMode: 'time' | 'datetime' | 'date' | 'month' }
 > = {
-  '1m': { upstreamInterval: '1m', range: '1d', ttlMs: 12_000, labelMode: 'time' },
-  '5m': { upstreamInterval: '5m', range: '5d', ttlMs: 20_000, labelMode: 'time' },
-  '15m': { upstreamInterval: '15m', range: '5d', ttlMs: 30_000, labelMode: 'datetime' },
-  '1h': { upstreamInterval: '1h', range: '1mo', ttlMs: 60_000, labelMode: 'datetime' },
-  '4h': { upstreamInterval: '1h', range: '3mo', ttlMs: 120_000, aggregate4h: true, labelMode: 'datetime' },
-  '1d': { upstreamInterval: '1d', range: '2y', ttlMs: 300_000, labelMode: 'date' },
-  '1wk': { upstreamInterval: '1wk', range: '5y', ttlMs: 600_000, labelMode: 'date' },
-  '1mo': { upstreamInterval: '1mo', range: '10y', ttlMs: 1_200_000, labelMode: 'month' },
+  '1m': { upstreamInterval: '1m', range: '1d', ttlMs: 4_000, labelMode: 'time' },
+  '5m': { upstreamInterval: '5m', range: '5d', ttlMs: 6_000, labelMode: 'time' },
+  '15m': { upstreamInterval: '15m', range: '5d', ttlMs: 10_000, labelMode: 'datetime' },
+  '1h': { upstreamInterval: '1h', range: '1mo', ttlMs: 20_000, labelMode: 'datetime' },
+  '4h': { upstreamInterval: '1h', range: '3mo', ttlMs: 60_000, aggregate4h: true, labelMode: 'datetime' },
+  '1d': { upstreamInterval: '1d', range: '2y', ttlMs: 180_000, labelMode: 'date' },
+  '1wk': { upstreamInterval: '1wk', range: '5y', ttlMs: 360_000, labelMode: 'date' },
+  '1mo': { upstreamInterval: '1mo', range: '10y', ttlMs: 600_000, labelMode: 'month' },
 };
 const MAX_SCALP_CACHE_ENTRIES = 96;
 const scalpCache = new Map<string, CachedEntry>();
@@ -915,7 +915,18 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
 
     const sliced = bars.slice(-160);
     const lastBar = sliced[sliced.length - 1];
-    const ageMinutes = Math.max(0, Math.round((Date.now() - lastBar.ts * 1000) / 60_000));
+    // Fold fresher regularMarketPrice from quote metadata into the forming bar
+    const metaPrice = result?.meta?.regularMarketPrice;
+    const metaTime = result?.meta?.regularMarketTime;
+    if (typeof metaPrice === 'number' && Number.isFinite(metaPrice) && metaPrice > 0) {
+      const mp = Number(metaPrice.toFixed(decimals));
+      lastBar.c = mp;
+      if (mp > lastBar.h) lastBar.h = mp;
+      if (mp < lastBar.l) lastBar.l = mp;
+    }
+    const latestTsSec =
+      typeof metaTime === 'number' && metaTime > lastBar.ts ? metaTime : lastBar.ts;
+    const ageMinutes = Math.max(0, Math.round((Date.now() - latestTsSec * 1000) / 60_000));
     const staleThreshold =
       interval === '1mo'
         ? 50_000
@@ -999,6 +1010,254 @@ app.get('/api/market-scalp', async (req, res) => {
     const msg = err instanceof Error ? err.message : 'Unexpected market data error.';
     res.status(502).json({ error: msg });
   }
+});
+
+// Fast real-time interbank spot quote endpoint (Swissquote BBO primary, Yahoo fallback)
+const liveQuoteCache = new Map<string, { entry: CachedEntry; data: { pair: string; price: number; bid: number; ask: number; spreadPips: number; ts: number; ageMinutes: number; marketClosed: boolean; source: string; updatedAt: string } }>();
+const liveQuoteInFlight = new Map<string, Promise<{ entry: CachedEntry; data: { pair: string; price: number; bid: number; ask: number; spreadPips: number; ts: number; ageMinutes: number; marketClosed: boolean; source: string; updatedAt: string } }>>();
+const liveQuoteRateBuckets = new Map<string, number[]>();
+const LIVE_QUOTE_TTL_MS = 900;
+
+const PAIR_PIP_SIZE: Record<string, number> = {
+  'EUR/USD': 0.0001,
+  'GBP/USD': 0.0001,
+  'USD/JPY': 0.01,
+  'USD/CHF': 0.0001,
+  'AUD/USD': 0.0001,
+  'USD/CAD': 0.0001,
+  'EUR/JPY': 0.01,
+  'GBP/JPY': 0.01,
+  'XAU/USD': 0.1,
+};
+
+type LiveQuoteData = {
+  pair: string;
+  price: number;
+  bid: number;
+  ask: number;
+  spreadPips: number;
+  ts: number;
+  ageMinutes: number;
+  marketClosed: boolean;
+  source: string;
+  updatedAt: string;
+};
+
+async function fetchSwissquoteBbo(pair: string): Promise<LiveQuoteData> {
+  const url = `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${pair}`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(3500),
+  });
+  if (!resp.ok) throw new Error(`Swissquote returned ${resp.status}`);
+  const arr = (await resp.json()) as Array<{
+    ts?: number;
+    spreadProfilePrices?: Array<{
+      spreadProfile?: string;
+      bid?: number;
+      ask?: number;
+    }>;
+  }>;
+  const first = Array.isArray(arr) ? arr[0] : null;
+  const profiles = first?.spreadProfilePrices ?? [];
+  const chosen =
+    profiles.find((p) => p.spreadProfile === 'prime') ??
+    profiles.find((p) => p.spreadProfile === 'premium') ??
+    profiles[0];
+  if (
+    !chosen ||
+    typeof chosen.bid !== 'number' ||
+    typeof chosen.ask !== 'number' ||
+    !Number.isFinite(chosen.bid) ||
+    !Number.isFinite(chosen.ask) ||
+    chosen.bid <= 0 ||
+    chosen.ask <= 0
+  ) {
+    throw new Error(`Invalid BBO quote for ${pair}`);
+  }
+  const decimals = PAIR_DECIMALS[pair] ?? 5;
+  const pipSize = PAIR_PIP_SIZE[pair] ?? 0.0001;
+  const bid = Number(chosen.bid.toFixed(decimals));
+  const ask = Number(chosen.ask.toFixed(decimals));
+  const price = Number(((bid + ask) / 2).toFixed(decimals));
+  const spreadPips = Number(Math.max(0.1, (ask - bid) / pipSize).toFixed(1));
+  const tsMs = typeof first?.ts === 'number' && first.ts > 0 ? first.ts : Date.now();
+  const ageMinutes = Math.max(0, Math.round((Date.now() - tsMs) / 60_000));
+  return {
+    pair,
+    price,
+    bid,
+    ask,
+    spreadPips,
+    ts: tsMs,
+    ageMinutes,
+    marketClosed: ageMinutes > 5,
+    source: 'Swissquote Live BBO',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function fetchYahooQuoteFallback(pair: string): Promise<LiveQuoteData> {
+  const symbol = YAHOO_PAIR_SYMBOLS[pair];
+  const decimals = PAIR_DECIMALS[pair] ?? 5;
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1m&range=1m`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!resp.ok) throw new Error(`Quote upstream returned ${resp.status}`);
+  const json = (await resp.json()) as {
+    chart?: {
+      result?: Array<{
+        meta?: {
+          regularMarketPrice?: number;
+          regularMarketTime?: number;
+        };
+      }>;
+    };
+  };
+  const meta = json?.chart?.result?.[0]?.meta;
+  const rawPrice = meta?.regularMarketPrice;
+  if (typeof rawPrice !== 'number' || !Number.isFinite(rawPrice) || rawPrice <= 0) {
+    throw new Error(`No live price returned for ${pair}`);
+  }
+  const pipSize = PAIR_PIP_SIZE[pair] ?? 0.0001;
+  const defaultSpreadPips = pair === 'XAU/USD' ? 3.5 : pair.includes('JPY') ? 1.4 : 1.2;
+  const half = (defaultSpreadPips * pipSize) / 2;
+  const price = Number(rawPrice.toFixed(decimals));
+  const bid = Number((price - half).toFixed(decimals));
+  const ask = Number((price + half).toFixed(decimals));
+  const tsMs =
+    typeof meta?.regularMarketTime === 'number' && meta.regularMarketTime > 0
+      ? meta.regularMarketTime * 1000
+      : Date.now();
+  const ageMinutes = Math.max(0, Math.round((Date.now() - tsMs) / 60_000));
+  return {
+    pair,
+    price,
+    bid,
+    ask,
+    spreadPips: defaultSpreadPips,
+    ts: tsMs,
+    ageMinutes,
+    marketClosed: ageMinutes > 25,
+    source: 'Yahoo Finance',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function fetchLiveSpotQuote(pair: string): Promise<{ entry: CachedEntry; data: LiveQuoteData }> {
+  const cached = liveQuoteCache.get(pair);
+  if (cached && Date.now() - cached.entry.ts < LIVE_QUOTE_TTL_MS) {
+    return cached;
+  }
+  const existing = liveQuoteInFlight.get(pair);
+  if (existing) return existing;
+
+  const task = (async () => {
+    let data: LiveQuoteData;
+    try {
+      data = await fetchSwissquoteBbo(pair);
+    } catch {
+      data = await fetchYahooQuoteFallback(pair);
+    }
+    const entry = buildCachedEntry(data);
+    const wrapped = { entry, data };
+    liveQuoteCache.set(pair, wrapped);
+    return wrapped;
+  })().finally(() => {
+    liveQuoteInFlight.delete(pair);
+  });
+
+  liveQuoteInFlight.set(pair, task);
+  return task;
+}
+
+app.get('/api/live-quote', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!recordRateHit(liveQuoteRateBuckets, ip, 60_000, 240)) {
+    res.status(429).json({ error: 'Too many quote requests.' });
+    return;
+  }
+  const pair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
+  if (!Object.prototype.hasOwnProperty.call(YAHOO_PAIR_SYMBOLS, pair)) {
+    res.status(400).json({ error: `Unsupported pair: ${pair}` });
+    return;
+  }
+  const cached = liveQuoteCache.get(pair);
+  try {
+    const { entry } = await fetchLiveSpotQuote(pair);
+    sendCachedEntry(req, res, entry, 0);
+  } catch (err) {
+    if (cached) {
+      sendCachedEntry(req, res, cached.entry, 0);
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'Quote fetch error.';
+    res.status(502).json({ error: msg });
+  }
+});
+
+// Low-battery persistent SSE tick stream (pushes real interbank ticks as they change)
+app.get('/api/live-quote-stream', (req, res) => {
+  const pair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
+  if (!Object.prototype.hasOwnProperty.call(YAHOO_PAIR_SYMBOLS, pair)) {
+    res.status(400).json({ error: `Unsupported pair: ${pair}` });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  let lastKey = '';
+  let lastPingAt = Date.now();
+  let tickBusy = false;
+
+  res.on('close', () => {
+    if (!res.writableEnded) closed = true;
+  });
+
+  const pushTick = async () => {
+    if (closed || tickBusy) return;
+    tickBusy = true;
+    try {
+      const { data } = await fetchLiveSpotQuote(pair);
+      if (closed) return;
+      const key = `${data.bid}|${data.ask}|${data.marketClosed}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        res.write(`data: ${JSON.stringify(data)}\n\n`);
+        lastPingAt = Date.now();
+      } else if (Date.now() - lastPingAt >= 15_000) {
+        res.write(': keepalive\n\n');
+        lastPingAt = Date.now();
+      }
+    } catch {
+      if (!closed && Date.now() - lastPingAt >= 15_000) {
+        res.write(': keepalive\n\n');
+        lastPingAt = Date.now();
+      }
+    } finally {
+      tickBusy = false;
+    }
+  };
+
+  void pushTick();
+  const timer = setInterval(() => {
+    if (closed) {
+      clearInterval(timer);
+      return;
+    }
+    void pushTick();
+  }, 1_100);
+
+  res.on('close', () => {
+    closed = true;
+    clearInterval(timer);
+  });
 });
 
 // ---------------------------------------------------------------------------

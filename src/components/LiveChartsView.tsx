@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -16,6 +16,35 @@ import type { AppTheme, AppView, ForexPair } from '../types/trading';
 import { ALL_PAIRS, PAIR_SPECS, formatPrice } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import type { MultiPairDataset } from '../lib/quantEngine';
+import {
+  type LiveScalpPayload,
+  type ScalpInterval,
+  fetchLiveScalpData,
+} from '../lib/liveMarket';
+import { type ScalpSignalResult, computeScalpSignal } from '../lib/scalpEngine';
+import {
+  type GlobalFactorsPayload,
+  PAIR_TRADING_WINDOWS,
+  evaluatePairMacroFactors,
+  fetchGlobalFactors,
+  getPairCurrentSlotRating,
+  getSessionWindowCountdown,
+} from '../lib/globalFactors';
+import { CandleLifecycleTimer } from './CandleLifecycleTimer';
+import { EntryShieldPanel } from './EntryShieldPanel';
+import {
+  evaluateEntryShield,
+  evaluateMarketSession,
+  formatCountdown,
+} from '../lib/entryShield';
+import { assessVolatilityAndLiquidity } from '../lib/volatilityLiquidity';
+
+const Mt5Terminal = lazy(() =>
+  import('./Mt5Terminal').then((m) => ({ default: m.Mt5Terminal })),
+);
+
+const LS_CHART_ENGINE_KEY = 'aitken_charts_engine_v1';
+type ChartEngine = 'tradingview' | 'mt5';
 
 interface LiveChartsViewProps {
   signalPair: ForexPair;
@@ -40,6 +69,17 @@ const TV_INTERVALS: { id: ChartInterval; label: string }[] = [
   { id: 'W', label: '1W' },
   { id: 'M', label: '1M' },
 ];
+
+const TV_TO_SCALP_INTERVAL: Record<ChartInterval, ScalpInterval> = {
+  '1': '1m',
+  '5': '5m',
+  '15': '15m',
+  '60': '1h',
+  '240': '4h',
+  D: '1d',
+  W: '1wk',
+  M: '1mo',
+};
 
 const LIVE_FEED_SYMBOLS: Record<ForexPair, string> = {
   'EUR/USD': 'FX_IDC:EURUSD',
@@ -170,6 +210,15 @@ export function LiveChartsView({
   onNavigate,
 }: LiveChartsViewProps) {
   const [interval, setInterval] = useState<ChartInterval>('15');
+  const [chartEngine, setChartEngine] = useState<ChartEngine>(() => {
+    try {
+      const saved = localStorage.getItem(LS_CHART_ENGINE_KEY);
+      if (saved === 'tradingview' || saved === 'mt5') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'mt5';
+  });
   const [tallMode, setTallMode] = useState(false);
   const [fullScreen, setFullScreen] = useState(false);
   const chartShellRef = useRef<HTMLDivElement | null>(null);
@@ -177,9 +226,181 @@ export function LiveChartsView({
   const [showRsi, setShowRsi] = useState(true);
   const [showMacd, setShowMacd] = useState(false);
   const [showBb, setShowBb] = useState(false);
+  const [tfPayloads, setTfPayloads] = useState<Partial<Record<ScalpInterval, LiveScalpPayload>>>({});
+  const [globalFactors, setGlobalFactors] = useState<GlobalFactorsPayload | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [liveSpreadPips, setLiveSpreadPips] = useState<number | null>(null);
+  const [showFsShield, setShowFsShield] = useState(false);
 
+  useEffect(() => {
+    setLiveSpreadPips(null);
+  }, [signalPair]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_CHART_ENGINE_KEY, chartEngine);
+    } catch {
+      // ignore storage errors
+    }
+  }, [chartEngine]);
+
+  const activeScalpIv = TV_TO_SCALP_INTERVAL[interval];
   const isLight = LIGHT_THEMES.has(theme);
   const tvSymbol = LIVE_FEED_SYMBOLS[signalPair];
+
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 10_000);
+    return () => window.clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadMacro = () => {
+      void fetchGlobalFactors()
+        .then((p) => {
+          if (active) setGlobalFactors(p);
+        })
+        .catch(() => {});
+    };
+    loadMacro();
+    const t = window.setInterval(() => {
+      if (!document.hidden) loadMacro();
+    }, 120_000);
+    return () => {
+      active = false;
+      window.clearInterval(t);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setTfPayloads({});
+    const targets: ScalpInterval[] = Array.from(new Set([activeScalpIv, '15m', '1h', '4h', '1d', '1wk']));
+    void Promise.allSettled(
+      targets.map((iv) => fetchLiveScalpData(signalPair, iv).then((p) => ({ iv, p }))),
+    ).then((results) => {
+      if (!active) return;
+      const next: Partial<Record<ScalpInterval, LiveScalpPayload>> = {};
+      for (const r of results) {
+        if (r.status === 'fulfilled') next[r.value.iv] = r.value.p;
+      }
+      setTfPayloads(next);
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signalPair]);
+
+  useEffect(() => {
+    let active = true;
+    if (!tfPayloads[activeScalpIv] || tfPayloads[activeScalpIv]?.pair !== signalPair) {
+      void fetchLiveScalpData(signalPair, activeScalpIv)
+        .then((p) => {
+          if (active) setTfPayloads((prev) => ({ ...prev, [activeScalpIv]: p }));
+        })
+        .catch(() => {});
+    }
+    const refreshMs =
+      activeScalpIv === '1m' || activeScalpIv === '5m'
+        ? chartEngine === 'mt5'
+          ? 25_000
+          : 30_000
+        : chartEngine === 'mt5'
+          ? 60_000
+          : 60_000;
+    const t = window.setInterval(() => {
+      if (document.hidden || !active) return;
+      void fetchLiveScalpData(signalPair, activeScalpIv)
+        .then((p) => {
+          if (active) setTfPayloads((prev) => ({ ...prev, [activeScalpIv]: p }));
+        })
+        .catch(() => {});
+    }, refreshMs);
+    return () => {
+      active = false;
+      window.clearInterval(t);
+    };
+  }, [signalPair, activeScalpIv, chartEngine]);
+
+  const macroEval = useMemo(
+    () => evaluatePairMacroFactors(signalPair, globalFactors),
+    [signalPair, globalFactors],
+  );
+
+  const matrixSignals = useMemo(() => {
+    const out: Partial<Record<ScalpInterval, ScalpSignalResult>> = {};
+    for (const iv of Object.keys(tfPayloads) as ScalpInterval[]) {
+      const payload = tfPayloads[iv];
+      if (payload && payload.pair === signalPair && payload.bars.length >= 25) {
+        const res = computeScalpSignal(signalPair, iv, payload.bars, payload.marketClosed, macroEval);
+        if (res) out[iv] = res;
+      }
+    }
+    return out;
+  }, [tfPayloads, signalPair, macroEval]);
+
+  const activeSignal = matrixSignals[activeScalpIv] ?? null;
+  const activePayload = tfPayloads[activeScalpIv]?.pair === signalPair ? tfPayloads[activeScalpIv] : null;
+  const pairWin = PAIR_TRADING_WINDOWS[signalPair];
+  const slotNow = getPairCurrentSlotRating(signalPair, nowMs);
+  const sessionTimer = useMemo(
+    () => getSessionWindowCountdown(signalPair, nowMs),
+    [signalPair, nowMs],
+  );
+  const volLiq = useMemo(() => {
+    if (!activeSignal) return null;
+    const marketClosed = Boolean(activePayload?.marketClosed);
+    const session = evaluateMarketSession(nowMs, marketClosed);
+    return assessVolatilityAndLiquidity({
+      pair: signalPair,
+      signal: activeSignal,
+      session,
+      marketClosed,
+      liveSpreadPips,
+    });
+  }, [activeSignal, activePayload?.marketClosed, nowMs, signalPair, liveSpreadPips]);
+  const volLiqChipClass =
+    volLiq?.verdict === 'TRADE'
+      ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+      : volLiq?.verdict === 'SELECTIVE'
+        ? 'border-teal-500/45 bg-teal-500/15 text-teal-700 dark:text-teal-300'
+        : volLiq?.verdict === 'WAIT'
+          ? 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+          : 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300';
+  const shieldOverlay = useMemo(() => {
+    if (!activeSignal) return null;
+    const ev = evaluateEntryShield({
+      pair: signalPair,
+      interval: activeScalpIv,
+      signal: activeSignal,
+      matrixSignals,
+      nowMs,
+      marketClosed: Boolean(activePayload?.marketClosed),
+      stabilitySeconds: 60,
+      requiredStabilitySeconds: 60,
+      cooldownSecondsLeft: 0,
+      liveSpreadPips,
+    });
+    return {
+      verdict: ev.verdict,
+      verdictTitle: ev.verdictTitle,
+      htfStatus: ev.htf.status,
+      inCloseWindow: ev.inCloseWindow,
+      candleCloseLabel: formatCountdown(ev.candleCloseSecondsLeft),
+      pullbackLimitPrice: ev.pullbackLimitPrice,
+      confirmStopPrice: ev.confirmStopPrice,
+      breakEvenPrice: ev.breakEvenPrice,
+      timeStopLabel: ev.timeStopLabel,
+      isChasing: ev.isChasing,
+      stretchAtr: ev.stretchAtr,
+      sessionQuality: ev.session.quality,
+    };
+  }, [activeSignal, signalPair, activeScalpIv, matrixSignals, nowMs, activePayload?.marketClosed, liveSpreadPips]);
+  const compactBest = pairWin.bestWindowEat.replace(/\s*EAT/gi, '').replace(/:00/g, '').replace(/\s*&\s*/g, '/');
+  const compactAvoid = pairWin.avoidWindowEat.replace(/\s*EAT/gi, '').replace(/:00/g, '').replace(/\s*&\s*/g, '/');
 
   const toggleFullScreen = () => {
     setFullScreen((prev) => {
@@ -266,31 +487,64 @@ export function LiveChartsView({
             Live Market Charts
           </h1>
           <p className="text-xs sm:text-sm text-stone-500 dark:text-stone-400 mt-1">
-            Real-time streaming <strong className="text-stone-800 dark:text-stone-200">{signalPair}</strong> candles (EAT / Nairobi clock) paired with your server FX feed below.
+            {chartEngine === 'mt5'
+              ? 'MT5-style practice terminal on live '
+              : 'Real-time streaming '}
+            <strong className="text-stone-800 dark:text-stone-200">{signalPair}</strong>
+            {chartEngine === 'mt5'
+              ? ' candles (EAT / Nairobi clock) with one-click Buy & Sell, SL/TP, and pending orders.'
+              : ' candles (EAT / Nairobi clock) paired with your server FX feed below.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Switchable Platform Toggle: MT5 Practice <-> TradingView */}
+          <div className="flex items-center rounded-md border border-stone-300 dark:border-white/15 p-0.5 bg-stone-100 dark:bg-black/40">
+            <button
+              type="button"
+              onClick={() => setChartEngine('mt5')}
+              className={`px-3 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                chartEngine === 'mt5'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
+              }`}
+            >
+              MT5 Practice
+            </button>
+            <button
+              type="button"
+              onClick={() => setChartEngine('tradingview')}
+              className={`px-3 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
+                chartEngine === 'tradingview'
+                  ? 'bg-stone-900 text-white dark:bg-amber-400 dark:text-stone-950 shadow-sm'
+                  : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
+              }`}
+            >
+              TradingView
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => onNavigate('overview')}
-            className="px-3 py-1.5 text-xs font-semibold rounded-md border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/5"
+            className="px-3 py-1.5 text-xs font-semibold rounded-md border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/5 whitespace-nowrap"
           >
-            Open Entry Shield &amp; Ticket
+            Entry Shield &amp; Ticket
           </button>
-          <a
-            href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/5"
-          >
-            <span>Pop Out</span>
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
+          {chartEngine === 'tradingview' && (
+            <a
+              href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/5 whitespace-nowrap"
+            >
+              <span>Pop Out</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
           <button
             type="button"
             onClick={() => setTallMode((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/5"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/5 whitespace-nowrap"
           >
             {tallMode ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             <span>{tallMode ? 'Compact' : 'Tall'}</span>
@@ -298,7 +552,7 @@ export function LiveChartsView({
           <button
             type="button"
             onClick={toggleFullScreen}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap"
           >
             <Maximize2 className="w-3.5 h-3.5" />
             <span>Full Screen</span>
@@ -325,18 +579,51 @@ export function LiveChartsView({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
-          <span className={`px-2 py-0.5 rounded font-bold ${actionClass}`}>
-            {signalAlert.action} ({signalAlert.buyVotes}B/{signalAlert.sellVotes}S)
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+          <span
+            className={`px-2 py-0.5 rounded font-bold ${actionClass}`}
+            title="1H Overview Bias (quick big-picture check)"
+          >
+            1H Bias: {signalAlert.action}
           </span>
-          <span className="text-stone-600 dark:text-stone-300">
-            SL <strong className="text-rose-600 dark:text-rose-400">{formatPrice(signalAlert.stopLoss, signalPair)}</strong>
+          {activeSignal && (
+            <>
+              <span
+                className={`px-2 py-0.5 rounded font-bold ${
+                  activeSignal.action === 'BUY'
+                    ? 'bg-emerald-600 text-white'
+                    : activeSignal.action === 'SELL'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/30'
+                }`}
+                title={`${activeSignal.totalRules}-Model Signal on ${activeScalpIv.toUpperCase()}`}
+              >
+                {activeScalpIv.toUpperCase()} {activeSignal.totalRules}M: {activeSignal.action} ({activeSignal.buyVotes}B/{activeSignal.sellVotes}S)
+              </span>
+              <span
+                className="px-2 py-0.5 rounded border border-stone-300 dark:border-white/15 text-stone-800 dark:text-stone-100 text-[10px] font-semibold"
+                title={`Model Auto SL ${formatPrice(activeSignal.stopLoss, signalPair)} / TP ${formatPrice(activeSignal.takeProfit, signalPair)}`}
+              >
+                SL <span className="text-rose-600 dark:text-rose-400">{activeSignal.slPips.toFixed(0)}p</span> · TP <span className="text-emerald-600 dark:text-emerald-400">{activeSignal.tpPips.toFixed(0)}p</span>
+              </span>
+            </>
+          )}
+          <span className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
+            Best {compactBest}
           </span>
-          <span className="text-stone-600 dark:text-stone-300">
-            TP <strong className="text-emerald-600 dark:text-emerald-400">{formatPrice(signalAlert.takeProfit, signalPair)}</strong>
+          <span className="px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-[10px] font-semibold">
+            Avoid {compactAvoid}
           </span>
-          <span className="text-stone-500 dark:text-stone-400">
-            Std spread {PAIR_SPECS[signalPair].typicalSpreadPips}p
+          {volLiq && (
+            <span
+              className={`px-2 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${volLiqChipClass}`}
+              title={`${volLiq.headline} — ${volLiq.entryAdvice} (${volLiq.sizeHint})`}
+            >
+              V:{volLiq.volatility} · L:{volLiq.liquidity} → {volLiq.verdict}
+            </span>
+          )}
+          <span className="text-[10px] text-stone-500 dark:text-stone-400">
+            {slotNow.eatClock} ({slotNow.rating}) · {liveSpreadPips !== null ? `${liveSpreadPips}p live` : `Std ${PAIR_SPECS[signalPair].typicalSpreadPips}p`}
           </span>
         </div>
       </div>
@@ -381,6 +668,8 @@ export function LiveChartsView({
             </button>
           ))}
         </div>
+
+        <CandleLifecycleTimer interval={TV_TO_SCALP_INTERVAL[interval]} compact />
       </div>
 
       {/* Main Live Streaming Graph (with true Full Screen mode) */}
@@ -399,8 +688,52 @@ export function LiveChartsView({
                 {signalPair}
               </span>
               <span className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${actionClass}`}>
-                {signalAlert.action} ({signalAlert.buyVotes}B/{signalAlert.sellVotes}S)
+                1H: {signalAlert.action}
               </span>
+              {activeSignal && (
+                <span className="px-2 py-0.5 rounded font-mono text-[11px] font-bold border border-stone-300 dark:border-white/20 text-stone-800 dark:text-stone-100">
+                  {activeScalpIv.toUpperCase()} {activeSignal.totalRules}M: {activeSignal.action} · SL {activeSignal.slPips.toFixed(0)}p / TP {activeSignal.tpPips.toFixed(0)}p
+                </span>
+              )}
+              {volLiq && (
+                <span
+                  className={`px-2 py-0.5 rounded border font-mono text-[10px] font-bold whitespace-nowrap ${volLiqChipClass}`}
+                  title={`${volLiq.headline} — ${volLiq.entryAdvice}`}
+                >
+                  V:{volLiq.volatility} · L:{volLiq.liquidity} · {volLiq.verdict}
+                </span>
+              )}
+              <CandleLifecycleTimer interval={activeScalpIv} compact />
+              {/* Session Best / Avoid Live Timer inside Full Screen chart */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono tabular-nums">
+                <span
+                  className={`px-2 py-0.5 rounded border whitespace-nowrap ${
+                    sessionTimer.inBest
+                      ? 'border-emerald-500 bg-emerald-600 text-white font-bold'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-semibold'
+                  }`}
+                  title={`Best low-noise window for ${signalPair}: ${pairWin.bestWindowEat}`}
+                >
+                  {sessionTimer.inBest
+                    ? `BEST NOW · ${sessionTimer.bestTimerLabel}`
+                    : `Best ${compactBest} · ${sessionTimer.bestTimerLabel}`}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded border whitespace-nowrap ${
+                    sessionTimer.inAvoid
+                      ? 'border-rose-500 bg-rose-600 text-white font-bold'
+                      : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 font-semibold'
+                  }`}
+                  title={`High-noise window to avoid for ${signalPair}: ${pairWin.avoidWindowEat}`}
+                >
+                  {sessionTimer.inAvoid
+                    ? `AVOID NOW · ${sessionTimer.avoidTimerLabel}`
+                    : `Avoid ${compactAvoid} · ${sessionTimer.avoidTimerLabel}`}
+                </span>
+                <span className="hidden sm:inline text-stone-500 dark:text-stone-400 whitespace-nowrap">
+                  {slotNow.eatClock}
+                </span>
+              </div>
               <div className="hidden md:flex items-center gap-1">
                 {ALL_PAIRS.map((p) => (
                   <button
@@ -419,6 +752,30 @@ export function LiveChartsView({
               </div>
             </div>
             <div className="flex items-center gap-2">
+              <div className="flex items-center rounded border border-stone-200 dark:border-white/10 p-0.5 bg-white dark:bg-black/40">
+                <button
+                  type="button"
+                  onClick={() => setChartEngine('mt5')}
+                  className={`px-2 py-0.5 text-[10px] font-semibold rounded ${
+                    chartEngine === 'mt5'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-stone-500 dark:text-stone-400'
+                  }`}
+                >
+                  MT5
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartEngine('tradingview')}
+                  className={`px-2 py-0.5 text-[10px] font-semibold rounded ${
+                    chartEngine === 'tradingview'
+                      ? 'bg-stone-900 text-white dark:bg-amber-400 dark:text-stone-950'
+                      : 'text-stone-500 dark:text-stone-400'
+                  }`}
+                >
+                  TV
+                </button>
+              </div>
               <div className="flex items-center gap-0.5 rounded border border-stone-200 dark:border-white/10 p-0.5">
                 {TV_INTERVALS.map((btn) => (
                   <button
@@ -437,6 +794,21 @@ export function LiveChartsView({
               </div>
               <button
                 type="button"
+                onClick={() => setShowFsShield((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border whitespace-nowrap ${
+                  showFsShield
+                    ? 'border-amber-500 bg-amber-500 text-stone-950'
+                    : shieldOverlay?.verdict === 'CONFIRMED'
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : shieldOverlay?.verdict === 'BLOCKED'
+                        ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <span>Shield{shieldOverlay ? `: ${shieldOverlay.verdict === 'CONFIRMED' ? 'OK' : shieldOverlay.verdict === 'CAUTION' ? 'WAIT' : 'STOP'}` : ''}</span>
+              </button>
+              <button
+                type="button"
                 onClick={toggleFullScreen}
                 className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-rose-600 hover:bg-rose-500 text-white"
               >
@@ -447,15 +819,68 @@ export function LiveChartsView({
           </div>
         )}
 
-        <TradingViewChart
-          symbol={tvSymbol}
-          interval={interval}
-          isLight={isLight}
-          studies={studies}
-          fullScreen={fullScreen}
-          tall={tallMode}
-        />
+        {fullScreen && showFsShield && activeSignal && (
+          <div className="shrink-0 max-h-[46vh] overflow-y-auto px-3 py-2 border-b border-stone-200 dark:border-white/10 bg-white dark:bg-[#0b0c0b]">
+            <EntryShieldPanel
+              pair={signalPair}
+              interval={activeScalpIv}
+              signal={activeSignal}
+              matrixSignals={matrixSignals}
+              marketClosed={Boolean(activePayload?.marketClosed)}
+              liveSpreadPips={liveSpreadPips}
+            />
+          </div>
+        )}
+
+        {chartEngine === 'mt5' ? (
+          <Suspense
+            fallback={
+              <div className="h-[460px] rounded-lg border border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-[#0c100e] flex items-center justify-center text-xs font-mono text-stone-500 dark:text-stone-400">
+                Loading MT5 Practice terminal...
+              </div>
+            }
+          >
+            <Mt5Terminal
+              signalPair={signalPair}
+              onSelectSignalPair={onSelectSignalPair}
+              activeInterval={activeScalpIv}
+              payload={activePayload}
+              liveDataset={liveDataset}
+              modelSignal={activeSignal}
+              isLight={isLight}
+              fullScreen={fullScreen}
+              tallMode={tallMode}
+              showEma={showEma}
+              showBb={showBb}
+              showRsi={showRsi}
+              showMacd={showMacd}
+              onLiveSpread={setLiveSpreadPips}
+              shieldOverlay={shieldOverlay}
+            />
+          </Suspense>
+        ) : (
+          <TradingViewChart
+            symbol={tvSymbol}
+            interval={interval}
+            isLight={isLight}
+            studies={studies}
+            fullScreen={fullScreen}
+            tall={tallMode}
+          />
+        )}
       </div>
+
+      {/* Synced Entry Shield (Green/Red Entry Bar) right under the live chart */}
+      {!fullScreen && activeSignal && (
+        <EntryShieldPanel
+          pair={signalPair}
+          interval={activeScalpIv}
+          signal={activeSignal}
+          matrixSignals={matrixSignals}
+          marketClosed={Boolean(activePayload?.marketClosed)}
+          liveSpreadPips={liveSpreadPips}
+        />
+      )}
 
       {/* All 9 Live Server-Feed Sparkline Graphs */}
       <div className="space-y-3 pt-2">

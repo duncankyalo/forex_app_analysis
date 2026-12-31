@@ -76,6 +76,29 @@ export async function fetchLiveScalpData(
   return (await resp.json()) as LiveScalpPayload;
 }
 
+export interface LiveQuotePayload {
+  pair: ForexPair;
+  price: number;
+  bid?: number;
+  ask?: number;
+  spreadPips?: number;
+  ts: number;
+  ageMinutes: number;
+  marketClosed: boolean;
+  source?: string;
+  updatedAt: string;
+}
+
+export async function fetchLiveQuote(pair: ForexPair): Promise<LiveQuotePayload> {
+  const resp = await fetch(`/api/live-quote?pair=${encodeURIComponent(pair)}`, {
+    cache: 'no-store',
+  });
+  if (!resp.ok) {
+    throw new Error(`Quote feed returned ${resp.status}`);
+  }
+  return (await resp.json()) as LiveQuotePayload;
+}
+
 export async function fetchLiveNewsCalendar(): Promise<LiveNewsPayload> {
   const resp = await fetch('/api/news-calendar');
   if (!resp.ok) {

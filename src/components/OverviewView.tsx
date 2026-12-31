@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AreaChart,
   Area,
@@ -17,11 +17,15 @@ import {
   TrendingDown,
   MinusCircle,
   RefreshCw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { TradeExecutionDesk, type ClosedGuardedTradeResult } from './TradeExecutionDesk';
 import { MarketModelChart } from './MarketModelChart';
 import { MarketTape } from './MarketTape';
 import { PriceAlertsDesk } from './PriceAlertsDesk';
+import { PAIR_TRADING_WINDOWS, getPairCurrentSlotRating } from '../lib/globalFactors';
+import { type VolLiqAssessment, VOL_LIQ_PLAYBOOK } from '../lib/volatilityLiquidity';
 import type {
   AccountCurrency,
   AppView,
@@ -153,6 +157,26 @@ export function OverviewView({
     openSessions.some((s) => s.id === 'LONDON') &&
     openSessions.some((s) => s.id === 'NEW_YORK');
 
+  const [deskLayout, setDeskLayout] = useState<'focus' | 'all'>(() => {
+    try {
+      const saved = localStorage.getItem('aitken_desk_layout_v1');
+      return saved === 'all' ? 'all' : 'focus';
+    } catch {
+      return 'focus';
+    }
+  });
+  const [phoneTab, setPhoneTab] = useState<'chart' | 'ticket' | 'more'>('chart');
+  const [volLiq, setVolLiq] = useState<VolLiqAssessment | null>(null);
+  const [showVolRules, setShowVolRules] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aitken_desk_layout_v1', deskLayout);
+    } catch {
+      // ignore storage errors
+    }
+  }, [deskLayout]);
+
   const journalStats = useMemo(() => {
     const closed = journalEntries.filter((e) => e.outcome !== 'OPEN');
     const wins = closed.filter((e) => e.outcome === 'WIN');
@@ -205,52 +229,82 @@ export function OverviewView({
   };
 
   return (
-    <div className="space-y-7">
-      {/* Editorial Intro row */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-stone-900 dark:text-stone-100">
-            Trading Desk
-          </h1>
-          <p className="mt-1 text-sm text-stone-600 dark:text-stone-400">
-            Real-time rates, multi-model signal consensus, risk guards, and direct execution planning.
-          </p>
+    <div className="space-y-6">
+      {/* 1. PRIORITY: Compact Header + Live Signal Decision Banner */}
+      <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-200 dark:border-white/10">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-stone-900 dark:text-stone-100">
+              Trading Desk
+            </h1>
+            <p className="text-xs text-stone-500 dark:text-stone-400">
+              What to trade now → confirm green bar → size &amp; execute → monitor alerts &amp; journal.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              aria-label="Signal pair"
+              value={signalPair}
+              onChange={(e) => onSelectSignalPair(e.target.value as ForexPair)}
+              className="px-2.5 py-1.5 text-xs font-mono font-semibold rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-900 dark:text-stone-100"
+            >
+              {ALL_PAIRS.map((p) => (
+                <option key={p} value={p}>{p}</option>
+              ))}
+            </select>
+            <button
+              onClick={onEnableNotifications}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:opacity-90 whitespace-nowrap"
+            >
+              <Bell className="w-3.5 h-3.5 text-amber-500" />
+              <span>{notifStatus === 'granted' ? 'Alerts On' : 'Notify Me'}</span>
+            </button>
+            <div className="inline-flex rounded-md border border-stone-300 dark:border-white/15 bg-stone-100/80 dark:bg-black/30 p-0.5 text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => setDeskLayout('focus')}
+                className={`px-2.5 py-1 rounded transition-colors ${
+                  deskLayout === 'focus'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
+                }`}
+                title="One-screen cockpit (side-by-side on laptop, quick tabs on phone)"
+              >
+                Focus
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeskLayout('all')}
+                className={`px-2.5 py-1 rounded transition-colors ${
+                  deskLayout === 'all'
+                    ? 'bg-amber-500 text-stone-950'
+                    : 'text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white'
+                }`}
+                title="Full stacked view"
+              >
+                All
+              </button>
+            </div>
+            <button
+              onClick={() => onNavigate('charts')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Live Charts
+            </button>
+            <button
+              onClick={() => onNavigate('quant')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 theme-surface text-stone-700 dark:text-stone-200 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+            >
+              Quant Lab
+            </button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            onClick={() => onNavigate('quant')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 theme-surface text-stone-700 dark:text-stone-200 hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
-          >
-            Open Quant Lab
-          </button>
-          <button
-            onClick={onToggleBot}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              isBotRunning
-                ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                : 'bg-amber-500 hover:bg-amber-400 text-stone-950'
-            }`}
-          >
-            {isBotRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {isBotRunning ? 'Pause Demo Bot' : 'Start Demo Bot'}
-          </button>
-        </div>
-      </div>
 
-      {/* Live Multi-Pair Ticker, 9-Pair Scanner & Currency Strength */}
-      <MarketTape
-        signalPair={signalPair}
-        onSelectPair={onSelectSignalPair}
-        liveDataset={liveDataset}
-      />
-
-      {/* Signal Alert & Execution Desk */}
-      <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-5 sm:p-6 space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1.5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+          <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
               <span className="font-semibold text-amber-600 dark:text-amber-400">
-                Signal Desk
+                1H Overview Bias
               </span>
               <span aria-hidden="true">·</span>
               <span
@@ -275,7 +329,6 @@ export function OverviewView({
                 <span>Refresh</span>
               </button>
             </div>
-
             <div className="flex items-center gap-2.5">
               {signalAlert.action === 'BUY' ? (
                 <TrendingUp className="w-5 h-5 text-emerald-500 shrink-0" />
@@ -288,95 +341,265 @@ export function OverviewView({
                 {signalAlert.headline}
               </h2>
             </div>
-
-            <p className="text-xs text-stone-600 dark:text-stone-400 max-w-2xl">
+            <p className="text-xs text-stone-600 dark:text-stone-400 max-w-3xl">
               {signalAlert.reason}
             </p>
           </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <select
-              aria-label="Signal pair"
-              value={signalPair}
-              onChange={(e) => onSelectSignalPair(e.target.value as ForexPair)}
-              className="px-2.5 py-2 text-xs font-mono font-medium rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-900 dark:text-stone-100"
-            >
-              {ALL_PAIRS.map((p) => (
-                <option key={p} value={p}>{p}</option>
-              ))}
-            </select>
-
-            <button
-              onClick={onEnableNotifications}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:opacity-90 whitespace-nowrap"
-            >
-              <Bell className="w-3.5 h-3.5 text-amber-500" />
-              <span>{notifStatus === 'granted' ? 'Alerts On' : 'Notify Me'}</span>
-            </button>
-          </div>
-        </div>
-
-        <TradeExecutionDesk
-          baseCurrency={baseCurrency}
-          defaultBalance={defaultBalance}
-          signalPair={signalPair}
-          onSelectPair={onSelectSignalPair}
-          signalAlert={signalAlert}
-          horizons={horizons}
-          nowUtc={nowUtc}
-          onRecordClosedPaperTrade={onRecordClosedPaperTrade}
-        />
-
-        <div className="pt-4 border-t border-stone-200 dark:border-white/10 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
-              Trade Budget by Time Horizon (Planned balance: {formatMoney(defaultBalance, baseCurrency)})
-            </span>
-          </div>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-            {horizons.map((h) => (
+          {(() => {
+            const pairWin = PAIR_TRADING_WINDOWS[signalPair];
+            const slotNow = getPairCurrentSlotRating(signalPair, nowUtc.getTime());
+            const compactBest = pairWin.bestWindowEat
+              .replace(/\s*EAT/gi, '')
+              .replace(/:00/g, '')
+              .replace(/\s*&\s*/g, '/');
+            const compactAvoid = pairWin.avoidWindowEat
+              .replace(/\s*EAT/gi, '')
+              .replace(/:00/g, '')
+              .replace(/\s*&\s*/g, '/');
+            const slotTone =
+              slotNow.rating === 'BEST'
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                : slotNow.rating === 'GOOD'
+                  ? 'border-teal-500/35 bg-teal-500/10 text-teal-700 dark:text-teal-300'
+                  : slotNow.rating === 'AVOID'
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300';
+            return (
               <div
-                key={h.id}
-                className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 px-3 py-2 text-xs"
+                className="shrink-0 flex flex-wrap lg:flex-col lg:items-end items-center gap-1.5 font-mono tabular-nums"
+                title={`${slotNow.advice}\nBest: ${pairWin.bestWindowEat}\nAvoid: ${pairWin.avoidWindowEat}`}
               >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-stone-600 dark:text-stone-300 font-medium">{h.label}</span>
-                  <span
-                    className={`text-[10px] font-mono font-semibold ${
-                      h.status === 'READY'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : h.status === 'PAUSED'
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                    }`}
-                  >
-                    {h.status}
+                <div className="inline-flex items-center gap-1.5 text-[11px] whitespace-nowrap">
+                  <span className="font-semibold text-stone-800 dark:text-stone-100">
+                    {slotNow.eatClock}
+                  </span>
+                  <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold leading-none ${slotTone}`}>
+                    {slotNow.rating}
+                  </span>
+                  <span className="text-[10px] text-stone-500 dark:text-stone-400">
+                    {openSessions.length > 0 ? openSessions.map((s) => s.name).join('/') : 'Weekend'}
                   </span>
                 </div>
-                <div className="font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 mt-0.5">
-                  {formatMoney(h.tradeRiskAmount, baseCurrency)}
+                <div className="inline-flex items-center gap-1.5 text-[10px] whitespace-nowrap">
+                  <span className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-semibold">
+                    Best {compactBest}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 font-semibold">
+                    Avoid {compactAvoid}
+                  </span>
                 </div>
-                <div className="text-[10px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
-                  Cap {formatMoney(h.maxPeriodRiskAmount, baseCurrency)} · {h.suggestedLots.toFixed(2)} lots
-                </div>
+                {volLiq && (
+                  <div className="inline-flex items-center gap-1.5 text-[10px] whitespace-nowrap">
+                    <span
+                      className={`px-1.5 py-0.5 rounded border font-bold leading-none ${
+                        volLiq.verdict === 'TRADE'
+                          ? 'border-emerald-500/45 bg-emerald-600 text-white'
+                          : volLiq.verdict === 'SELECTIVE'
+                            ? 'border-teal-500/45 bg-teal-600 text-white'
+                            : volLiq.verdict === 'WAIT'
+                              ? 'border-amber-500/45 bg-amber-500 text-stone-950'
+                              : 'border-rose-500/45 bg-rose-600 text-white'
+                      }`}
+                      title={`${volLiq.headline} — ${volLiq.entryAdvice}`}
+                    >
+                      {volLiq.verdict}
+                    </span>
+                    <span className="font-semibold text-stone-700 dark:text-stone-200">
+                      V:{volLiq.volatility} · L:{volLiq.liquidity}
+                    </span>
+                    <span className="text-stone-500 dark:text-stone-400">
+                      ({volLiq.sizeHint})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowVolRules((v) => !v)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-stone-300 dark:border-white/15 bg-white/70 dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/10 font-sans font-semibold"
+                    >
+                      <span>Rules</span>
+                      {showVolRules ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                    </button>
+                  </div>
+                )}
               </div>
-            ))}
+            );
+          })()}
+        </div>
+
+        {showVolRules && (
+          <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2">
+            {volLiq && (
+              <p className="text-[11px] text-stone-700 dark:text-stone-200">
+                <strong>Now ({signalPair}):</strong> {volLiq.headline}. {volLiq.reason}{' '}
+                <strong>Entry:</strong> {volLiq.entryAdvice} <strong>Risk:</strong> {volLiq.stopAdvice}
+              </p>
+            )}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[10px] border-collapse">
+                <thead>
+                  <tr className="text-stone-500 dark:text-stone-400 border-b border-stone-200 dark:border-white/10 font-mono">
+                    <th className="py-1 pr-2">Volatility</th>
+                    <th className="py-1 pr-2">Liquidity</th>
+                    <th className="py-1 pr-2">Action</th>
+                    <th className="py-1 pr-2">Size</th>
+                    <th className="py-1">When to Trade</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-200/60 dark:divide-white/5">
+                  {VOL_LIQ_PLAYBOOK.map((row) => (
+                    <tr key={row.id} className="text-stone-700 dark:text-stone-200">
+                      <td className="py-1.5 pr-2 font-mono whitespace-nowrap">{row.vol}</td>
+                      <td className="py-1.5 pr-2 font-mono whitespace-nowrap">{row.liq}</td>
+                      <td className="py-1.5 pr-2 whitespace-nowrap">
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-mono font-bold text-[9px] ${
+                            row.verdict === 'TRADE'
+                              ? 'bg-emerald-600 text-white'
+                              : row.verdict === 'SELECTIVE'
+                                ? 'bg-teal-600 text-white'
+                                : row.verdict === 'WAIT'
+                                  ? 'bg-amber-500 text-stone-950'
+                                  : 'bg-rose-600 text-white'
+                          }`}
+                        >
+                          {row.verdict}
+                        </span>
+                      </td>
+                      <td className="py-1.5 pr-2 font-mono whitespace-nowrap">{row.size}</td>
+                      <td className="py-1.5 text-stone-600 dark:text-stone-300">{row.whenToUse}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Phone & Tablet Quick One-Screen Tab Switcher (Focus mode only) */}
+      {deskLayout === 'focus' && (
+        <div className="xl:hidden sticky top-2 z-20 grid grid-cols-3 gap-1 p-1 rounded-lg border border-stone-300 dark:border-white/15 bg-white/95 dark:bg-[#0d1512]/95 backdrop-blur-md shadow-sm text-xs font-semibold">
+          {(
+            [
+              { id: 'chart', label: 'Chart & Shield' },
+              { id: 'ticket', label: 'Trade Ticket' },
+              { id: 'more', label: 'Scan & News' },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setPhoneTab(t.id)}
+              className={`py-2 px-2 rounded-md transition-colors whitespace-nowrap ${
+                phoneTab === t.id
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-white/5'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* 2 & 3. Single-Screen Cockpit (side-by-side on xl+ in Focus mode) or Stacked All mode */}
+      <div
+        className={
+          deskLayout === 'focus'
+            ? 'grid grid-cols-1 xl:grid-cols-12 gap-5 items-start'
+            : 'space-y-6'
+        }
+      >
+        <div
+          className={
+            deskLayout === 'focus'
+              ? `xl:col-span-7 min-w-0 ${phoneTab !== 'chart' ? 'hidden xl:block' : ''}`
+              : ''
+          }
+        >
+          <MarketModelChart
+            signalPair={signalPair}
+            baseCurrency={baseCurrency}
+            liveDataset={liveDataset}
+            paperTrades={paperTrades}
+            signalAlert={signalAlert}
+            stopLoss={ticketMetrics.stopLoss}
+            takeProfit={ticketMetrics.takeProfit}
+            isBotRunning={isBotRunning}
+            onVolLiqChange={setVolLiq}
+          />
+        </div>
+
+        <div
+          className={
+            deskLayout === 'focus'
+              ? `xl:col-span-5 xl:sticky xl:top-4 min-w-0 ${phoneTab !== 'ticket' ? 'hidden xl:block' : ''}`
+              : ''
+          }
+        >
+          <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-4 sm:p-5 space-y-4">
+            <TradeExecutionDesk
+              baseCurrency={baseCurrency}
+              defaultBalance={defaultBalance}
+              signalPair={signalPair}
+              onSelectPair={onSelectSignalPair}
+              signalAlert={signalAlert}
+              horizons={horizons}
+              nowUtc={nowUtc}
+              onRecordClosedPaperTrade={onRecordClosedPaperTrade}
+              volLiq={volLiq}
+            />
+
+            <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
+                  Trade Budget by Time Horizon ({formatMoney(defaultBalance, baseCurrency)})
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {horizons.map((h) => (
+                  <div
+                    key={h.id}
+                    className="rounded-md border border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-black/20 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-stone-600 dark:text-stone-300 font-medium">{h.label}</span>
+                      <span
+                        className={`text-[10px] font-mono font-semibold ${
+                          h.status === 'READY'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : h.status === 'PAUSED'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {h.status}
+                      </span>
+                    </div>
+                    <div className="font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100 mt-0.5">
+                      {formatMoney(h.tradeRiskAmount, baseCurrency)}
+                    </div>
+                    <div className="text-[10px] font-mono tabular-nums text-stone-500 dark:text-stone-400">
+                      Cap {formatMoney(h.maxPeriodRiskAmount, baseCurrency)} · {h.suggestedLots.toFixed(2)} lots
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
-      <MarketModelChart
+      {/* 4–8. Secondary Sections (shown directly below on laptop, or inside Scan & News tab on phone Focus mode) */}
+      <div className={`space-y-6 ${deskLayout === 'focus' && phoneTab !== 'more' ? 'hidden xl:block' : ''}`}>
+
+      {/* 4. Scan Other Currency Pairs */}
+      <MarketTape
         signalPair={signalPair}
-        baseCurrency={baseCurrency}
+        onSelectPair={onSelectSignalPair}
         liveDataset={liveDataset}
-        paperTrades={paperTrades}
-        signalAlert={signalAlert}
-        stopLoss={ticketMetrics.stopLoss}
-        takeProfit={ticketMetrics.takeProfit}
-        isBotRunning={isBotRunning}
       />
 
-      {/* Real Price Alerts, Desk Bell, Session Timeline & Pre-Trade Discipline */}
+      {/* 5. Price Alerts, Bell & Pre-Trade Discipline */}
       <PriceAlertsDesk
         signalPair={signalPair}
         signalAlert={signalAlert}
@@ -394,8 +617,8 @@ export function OverviewView({
         }}
       />
 
-      {/* 4-column summary strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 border border-stone-200 dark:border-white/10 rounded-lg theme-surface divide-y sm:divide-y-0 sm:divide-x divide-stone-200 dark:divide-white/10">
+      {/* 6. Key Trading Summary */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 border border-stone-200 dark:border-white/10 rounded-lg theme-surface divide-y sm:divide-y-0 sm:divide-x divide-stone-200 dark:divide-white/10">
         <div className="p-5">
           <div className="text-xs font-medium text-stone-500 dark:text-stone-400">
             Journal Net P&amp;L
@@ -429,24 +652,6 @@ export function OverviewView({
 
         <div className="p-5">
           <div className="text-xs font-medium text-stone-500 dark:text-stone-400">
-            Demo Bot Account
-          </div>
-          <div className="mt-2 text-2xl font-mono font-semibold tabular-nums text-stone-900 dark:text-stone-100">
-            {formatMoney(defaultBalance + paperNetPnl, baseCurrency)}
-          </div>
-          <div
-            className={`mt-1.5 text-xs font-mono tabular-nums ${
-              paperNetPnl >= 0
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : 'text-rose-600 dark:text-rose-400'
-            }`}
-          >
-            {formatMoney(paperNetPnl, baseCurrency, true)} · {paperTrades.length} paper fills
-          </div>
-        </div>
-
-        <div className="p-5">
-          <div className="text-xs font-medium text-stone-500 dark:text-stone-400">
             Active Market Sessions
           </div>
           <div className="mt-2 text-2xl font-semibold text-stone-900 dark:text-stone-100 truncate">
@@ -458,8 +663,61 @@ export function OverviewView({
         </div>
       </div>
 
-      {/* Main 2-column split */}
+      {/* 7. Upcoming High-Impact News & Journal Equity */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-stretch">
+        <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-6 flex flex-col">
+          <div className="flex items-center justify-between gap-4 mb-4">
+            <h2 className="text-base font-semibold text-stone-900 dark:text-stone-100">
+              Upcoming High-Impact News
+            </h2>
+            <button
+              onClick={() => onNavigate('sessions')}
+              className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0"
+            >
+              Manage alerts
+            </button>
+          </div>
+
+          <div className="divide-y divide-stone-200 dark:divide-white/10 flex-1">
+            {upcomingNews.map((ev) => (
+              <div key={ev.eventCode} className="py-3 flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">
+                    {ev.eventTitle}
+                  </div>
+                  <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
+                    {ev.currency} · {ev.impact === 'HIGH' ? 'High impact' : 'Medium impact'} · Forecast{' '}
+                    <span className="font-mono tabular-nums">{ev.forecast}</span>
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-xs font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400">
+                    in {formatCountdown(ev.offsetMinutesFromNow)}
+                  </div>
+                  <div className="text-[11px] text-stone-500 mt-0.5">
+                    {ev.alertEnabled ? 'Alert on' : 'Muted'}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-4 pt-4 border-t border-stone-200 dark:border-white/10 grid grid-cols-2 gap-3">
+            <button
+              onClick={() => onNavigate('calculator')}
+              className="px-3 py-2 text-xs font-medium text-stone-800 dark:text-stone-200 bg-stone-100 dark:bg-white/10 hover:bg-stone-200 dark:hover:bg-white/15 rounded-md transition-colors whitespace-nowrap"
+            >
+              Size a Position
+            </button>
+            <button
+              onClick={() => onNavigate('sessions')}
+              className="px-3 py-2 text-xs font-medium text-stone-800 dark:text-stone-200 bg-stone-100 dark:bg-white/10 hover:bg-stone-200 dark:hover:bg-white/15 rounded-md transition-colors whitespace-nowrap"
+            >
+              Best Hours (EAT)
+            </button>
+          </div>
+        </div>
+
         <div className="xl:col-span-2 rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-6 flex flex-col">
           <div className="flex items-center justify-between gap-4 mb-5">
             <div>
@@ -512,109 +770,10 @@ export function OverviewView({
             </ResponsiveContainer>
           </div>
         </div>
-
-        <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-6 flex flex-col">
-          <div className="flex items-center justify-between gap-4 mb-4">
-            <h2 className="text-base font-semibold text-stone-900 dark:text-stone-100">
-              Upcoming High-Impact News
-            </h2>
-            <button
-              onClick={() => onNavigate('sessions')}
-              className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap shrink-0"
-            >
-              Manage alerts
-            </button>
-          </div>
-
-          <div className="divide-y divide-stone-200 dark:divide-white/10 flex-1">
-            {upcomingNews.map((ev) => (
-              <div key={ev.eventCode} className="py-3 flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">
-                    {ev.eventTitle}
-                  </div>
-                  <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                    {ev.currency} · {ev.impact === 'HIGH' ? 'High impact' : 'Medium impact'} · Forecast{' '}
-                    <span className="font-mono tabular-nums">{ev.forecast}</span>
-                  </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div className="text-xs font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400">
-                    in {formatCountdown(ev.offsetMinutesFromNow)}
-                  </div>
-                  <div className="text-[11px] text-stone-500 mt-0.5">
-                    {ev.alertEnabled ? 'Alert on' : 'Muted'}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="mt-4 pt-4 border-t border-stone-200 dark:border-white/10 grid grid-cols-2 gap-3">
-            <button
-              onClick={() => onNavigate('calculator')}
-              className="px-3 py-2 text-xs font-medium text-stone-800 dark:text-stone-200 bg-stone-100 dark:bg-white/10 hover:bg-stone-200 dark:hover:bg-white/15 rounded-md transition-colors whitespace-nowrap"
-            >
-              Size a Position
-            </button>
-            <button
-              onClick={() => onNavigate('bot')}
-              className="px-3 py-2 text-xs font-medium text-stone-800 dark:text-stone-200 bg-stone-100 dark:bg-white/10 hover:bg-stone-200 dark:hover:bg-white/15 rounded-md transition-colors whitespace-nowrap"
-            >
-              Backtest Rules
-            </button>
-          </div>
-        </div>
       </div>
 
-      {/* Bottom: Active Strategies & Recent Journal Entries */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface overflow-hidden">
-          <div className="px-6 py-4 flex items-center justify-between border-b border-stone-200 dark:border-white/10">
-            <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
-              Configured Bot Strategies
-            </h2>
-            <button
-              onClick={() => onNavigate('bot')}
-              className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap"
-            >
-              Open bot desk
-            </button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-stone-500 dark:text-stone-400 border-b border-stone-200 dark:border-white/10">
-                <tr>
-                  <th className="px-6 py-2.5 font-medium">Strategy</th>
-                  <th className="px-3 py-2.5 font-medium">Pair / TF</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Return</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Max DD</th>
-                  <th className="px-6 py-2.5 font-medium text-right">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-200 dark:divide-white/10">
-                {strategies.slice(0, 4).map((s) => (
-                  <tr key={s.id} className="hover:bg-stone-50 dark:hover:bg-white/5 transition-colors">
-                    <td className="px-6 py-3 font-medium text-stone-900 dark:text-stone-100">{s.name}</td>
-                    <td className="px-3 py-3 text-stone-600 dark:text-stone-400 font-mono whitespace-nowrap">
-                      {s.pair} · {s.timeframe}
-                    </td>
-                    <td className={`px-3 py-3 text-right font-mono tabular-nums ${s.lastBacktestReturnPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                      {s.lastBacktestReturnPct >= 0 ? '+' : ''}{s.lastBacktestReturnPct.toFixed(1)}%
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono tabular-nums text-stone-600 dark:text-stone-300">
-                      -{s.lastBacktestDrawdownPct.toFixed(1)}%
-                    </td>
-                    <td className="px-6 py-3 text-right whitespace-nowrap text-stone-600 dark:text-stone-400">
-                      {s.status === 'DEMO_ACTIVE' ? 'Active' : 'Paused'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
+      {/* 8. Recent Journal Logs */}
+      <div className="grid grid-cols-1 gap-6">
         <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface overflow-hidden">
           <div className="px-6 py-4 flex items-center justify-between border-b border-stone-200 dark:border-white/10">
             <h2 className="text-sm font-semibold text-stone-900 dark:text-stone-100">
@@ -662,6 +821,7 @@ export function OverviewView({
             </table>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

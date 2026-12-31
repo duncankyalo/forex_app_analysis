@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertOctagon,
   Bell,
   BellRing,
+  ChevronDown,
+  ChevronUp,
   Clock,
   MessageSquare,
   ShieldAlert,
@@ -18,6 +21,7 @@ import { formatPrice } from '../lib/forexMath';
 import type { ScalpInterval } from '../lib/liveMarket';
 import type { ScalpSignalResult } from '../lib/scalpEngine';
 import { evaluateEntryShield, formatCountdown } from '../lib/entryShield';
+import { VOL_LIQ_PLAYBOOK } from '../lib/volatilityLiquidity';
 import { playDeskAlertChime } from '../lib/audioAlerts';
 
 interface EntryShieldPanelProps {
@@ -26,6 +30,7 @@ interface EntryShieldPanelProps {
   signal: ScalpSignalResult;
   matrixSignals: Partial<Record<ScalpInterval, ScalpSignalResult>>;
   marketClosed: boolean;
+  liveSpreadPips?: number | null;
 }
 
 interface AlertPrefs {
@@ -114,6 +119,7 @@ export function EntryShieldPanel({
   signal,
   matrixSignals,
   marketClosed,
+  liveSpreadPips,
 }: EntryShieldPanelProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(() => readSavedCooldown());
@@ -131,6 +137,7 @@ export function EntryShieldPanel({
   } | null>(null);
   const [smsFeedback, setSmsFeedback] = useState<string>('');
   const [showAlertControls, setShowAlertControls] = useState(false);
+  const [showVolLiqGuide, setShowVolLiqGuide] = useState(false);
 
   const lastAlertKeyRef = useRef<string>('');
   const candleCloseLeftRef = useRef<number>(0);
@@ -144,8 +151,17 @@ export function EntryShieldPanel({
   }
 
   useEffect(() => {
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
+    const t = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 1000);
+    const onVis = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, []);
 
   useEffect(() => {
@@ -206,8 +222,9 @@ export function EntryShieldPanel({
         stabilitySeconds,
         requiredStabilitySeconds: HOLD_TARGET_SECONDS,
         cooldownSecondsLeft,
+        liveSpreadPips,
       }),
-    [pair, interval, signal, matrixSignals, nowMs, marketClosed, stabilitySeconds, cooldownSecondsLeft],
+    [pair, interval, signal, matrixSignals, nowMs, marketClosed, stabilitySeconds, cooldownSecondsLeft, liveSpreadPips],
   );
   candleCloseLeftRef.current = shield.candleCloseSecondsLeft;
 
@@ -686,6 +703,139 @@ export function EntryShieldPanel({
           )}
         </div>
       </div>
+
+      {/* Volatility & Liquidity Trading Advisor */}
+      {(() => {
+        const reg = shield.regime;
+        const badgeClass =
+          reg.verdict === 'TRADE'
+            ? 'bg-emerald-600 text-white'
+            : reg.verdict === 'SELECTIVE'
+              ? 'bg-teal-600 text-white'
+              : reg.verdict === 'WAIT'
+                ? 'bg-amber-500 text-stone-950'
+                : 'bg-rose-600 text-white';
+        const frameClass =
+          reg.verdict === 'TRADE'
+            ? 'border-emerald-500/35 bg-emerald-500/[0.06]'
+            : reg.verdict === 'SELECTIVE'
+              ? 'border-teal-500/35 bg-teal-500/[0.06]'
+              : reg.verdict === 'WAIT'
+                ? 'border-amber-500/35 bg-amber-500/[0.06]'
+                : 'border-rose-500/35 bg-rose-500/[0.06]';
+        const levelColor = (lvl: 'LOW' | 'NORMAL' | 'HIGH' | 'EXTREME', kind: 'vol' | 'liq') => {
+          if (kind === 'liq') {
+            return lvl === 'HIGH'
+              ? 'text-emerald-700 dark:text-emerald-300'
+              : lvl === 'NORMAL'
+                ? 'text-teal-700 dark:text-teal-300'
+                : 'text-rose-700 dark:text-rose-300';
+          }
+          return lvl === 'EXTREME'
+            ? 'text-rose-700 dark:text-rose-300'
+            : lvl === 'HIGH'
+              ? 'text-amber-700 dark:text-amber-300'
+              : lvl === 'NORMAL'
+                ? 'text-emerald-700 dark:text-emerald-300'
+                : 'text-stone-600 dark:text-stone-400';
+        };
+        return (
+          <div className={`rounded-md border p-3 space-y-2 ${frameClass}`}>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                  <Activity className="w-3.5 h-3.5 text-stone-700 dark:text-stone-200 shrink-0" />
+                  <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] leading-none ${badgeClass}`}>
+                    {reg.verdict}
+                  </span>
+                  <span className="font-semibold text-stone-900 dark:text-stone-100">
+                    {reg.regimeTag}
+                  </span>
+                  <span className="text-stone-400">·</span>
+                  <span>
+                    Vol:{' '}
+                    <strong className={levelColor(reg.volatility, 'vol')}>
+                      {reg.volatility}
+                    </strong>{' '}
+                    ({reg.volRatio.toFixed(2)}×, {reg.volPercentile}th pct)
+                  </span>
+                  <span className="text-stone-400">·</span>
+                  <span>
+                    Liq:{' '}
+                    <strong className={levelColor(reg.liquidity, 'liq')}>
+                      {reg.liquidity}
+                    </strong>{' '}
+                    ({reg.effectiveSpreadPips}p{reg.isLiveSpread ? ' live' : ' std'})
+                  </span>
+                </div>
+                <p className="text-[11px] font-semibold text-stone-800 dark:text-stone-100">
+                  {reg.headline}
+                </p>
+                <p className="text-[10px] text-stone-600 dark:text-stone-300 leading-relaxed">
+                  {reg.reason} <strong>Entry:</strong> {reg.entryAdvice} <strong>Risk:</strong> {reg.stopAdvice}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 text-[10px] font-mono tabular-nums">
+                <div className="text-right">
+                  <div className="text-[9px] uppercase text-stone-500">Playstyle / Size</div>
+                  <div className="font-bold text-stone-900 dark:text-stone-100">
+                    {reg.playstyle} · {reg.sizeHint}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowVolLiqGuide((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-stone-300 dark:border-white/15 bg-white/70 dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:bg-white dark:hover:bg-black/50 font-sans font-semibold"
+                >
+                  <span>Rules</span>
+                  {showVolLiqGuide ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                </button>
+              </div>
+            </div>
+
+            {showVolLiqGuide && (
+              <div className="pt-2 border-t border-stone-200/80 dark:border-white/10 overflow-x-auto">
+                <table className="w-full text-left text-[10px] border-collapse">
+                  <thead>
+                    <tr className="text-stone-500 dark:text-stone-400 border-b border-stone-200 dark:border-white/10 font-mono">
+                      <th className="py-1 pr-2">Volatility</th>
+                      <th className="py-1 pr-2">Liquidity</th>
+                      <th className="py-1 pr-2">Action</th>
+                      <th className="py-1 pr-2">Size</th>
+                      <th className="py-1">When to Use</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-200/60 dark:divide-white/5">
+                    {VOL_LIQ_PLAYBOOK.map((row) => (
+                      <tr key={row.id} className="text-stone-700 dark:text-stone-200">
+                        <td className="py-1.5 pr-2 font-mono whitespace-nowrap">{row.vol}</td>
+                        <td className="py-1.5 pr-2 font-mono whitespace-nowrap">{row.liq}</td>
+                        <td className="py-1.5 pr-2 whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-mono font-bold text-[9px] ${
+                              row.verdict === 'TRADE'
+                                ? 'bg-emerald-600 text-white'
+                                : row.verdict === 'SELECTIVE'
+                                  ? 'bg-teal-600 text-white'
+                                  : row.verdict === 'WAIT'
+                                    ? 'bg-amber-500 text-stone-950'
+                                    : 'bg-rose-600 text-white'
+                            }`}
+                          >
+                            {row.verdict}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-2 font-mono whitespace-nowrap">{row.size}</td>
+                        <td className="py-1.5 text-stone-600 dark:text-stone-300">{row.whenToUse}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Blockers / Cautions concise strip */}
       {(shield.blockers.length > 1 || shield.cautions.length > 1) && (

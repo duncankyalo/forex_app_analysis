@@ -2,6 +2,7 @@ import type { ForexPair } from '../types/trading';
 import { PAIR_SPECS } from './forexMath';
 import type { ScalpInterval } from './liveMarket';
 import type { ScalpSignalResult } from './scalpEngine';
+import { type VolLiqAssessment, assessVolatilityAndLiquidity } from './volatilityLiquidity';
 
 export interface SessionInfo {
   label: string;
@@ -34,6 +35,7 @@ export interface EntryShieldEvaluation {
   timeStopLabel: string;
   htf: HtfCheckResult;
   session: SessionInfo;
+  regime: VolLiqAssessment;
 }
 
 const INTERVAL_SECONDS: Record<ScalpInterval, number> = {
@@ -208,6 +210,7 @@ export function evaluateEntryShield(params: {
   stabilitySeconds: number;
   requiredStabilitySeconds: number;
   cooldownSecondsLeft: number;
+  liveSpreadPips?: number | null;
 }): EntryShieldEvaluation {
   const {
     pair,
@@ -219,11 +222,19 @@ export function evaluateEntryShield(params: {
     stabilitySeconds,
     requiredStabilitySeconds,
     cooldownSecondsLeft,
+    liveSpreadPips,
   } = params;
 
   const spec = PAIR_SPECS[pair];
   const countdown = getCandleCloseCountdown(interval, nowMs);
   const session = evaluateMarketSession(nowMs, marketClosed);
+  const regime = assessVolatilityAndLiquidity({
+    pair,
+    signal,
+    session,
+    marketClosed,
+    liveSpreadPips,
+  });
   const htf = evaluateHtfAlignment(interval, signal.action, matrixSignals);
 
   const atrPrice = Math.max(signal.atrPips * spec.pipSize, spec.pipSize * 2);
@@ -231,8 +242,10 @@ export function evaluateEntryShield(params: {
   const isChasing =
     stretchAtr >= 0.85 || Math.abs(signal.zScore) >= 1.55 || (signal.action === 'BUY' && signal.rsi7 >= 68) || (signal.action === 'SELL' && signal.rsi7 <= 32);
 
-  // Compute smart pending order alternatives to avoid blind Market chasing
-  const spreadPrice = signal.typicalSpreadPips * spec.pipSize;
+  // Compute smart pending order alternatives using live interbank spread when available
+  const effectiveSpreadPips = regime.effectiveSpreadPips;
+  const spreadPrice = effectiveSpreadPips * spec.pipSize;
+  const effectiveSpreadToTargetPct = Math.round((effectiveSpreadPips / Math.max(0.5, signal.tpPips)) * 100);
   const dirSign = signal.action === 'SELL' ? -1 : 1;
   const pullbackTarget =
     signal.action === 'SELL'
@@ -275,14 +288,20 @@ export function evaluateEntryShield(params: {
   if (session.quality === 'TRAP') {
     blockers.push(`${session.label}: spreads/whipsaws are elevated.`);
   }
+  if (regime.spreadSpike) {
+    blockers.push(`Live spread spiked to ${regime.effectiveSpreadPips}p (${regime.spreadRatio.toFixed(1)}× typical) — thin liquidity.`);
+  }
+  if (regime.liquidity === 'LOW' && (regime.volatility === 'HIGH' || regime.volatility === 'EXTREME')) {
+    blockers.push(`Low liquidity + ${regime.volatility.toLowerCase()} volatility (${regime.regimeTag}) — whipsaw trap.`);
+  }
   if (signal.action === 'WAIT') {
     blockers.push('Signal is WAIT (mixed models or spread/GARCH gate active).');
   }
   if (htf.status === 'COUNTER_TREND') {
     blockers.push(htf.summary);
   }
-  if (signal.spreadToTargetPct >= 25) {
-    blockers.push(`Standard spread eats ${signal.spreadToTargetPct}% of target.`);
+  if (effectiveSpreadToTargetPct >= 25) {
+    blockers.push(`Spread eats ${effectiveSpreadToTargetPct}% of target (${effectiveSpreadPips}p live/std).`);
   }
   if (signal.backtest.totalSignals >= 8 && signal.backtest.hitRatePct < 45) {
     blockers.push(`Recent net-of-spread hit rate is weak (${signal.backtest.hitRatePct}%).`);
@@ -301,7 +320,12 @@ export function evaluateEntryShield(params: {
     if (htf.status === 'MIXED') {
       cautions.push('Higher timeframes are mixed/WAIT — reduce size by half.');
     }
-    if (session.quality === 'CHOP') {
+    if (regime.volatility === 'EXTREME') {
+      cautions.push(`Extreme volatility (${regime.volPercentile}th pct) — wait for cool-down & cut size to ${regime.sizeHint}.`);
+    } else if (regime.volatility === 'LOW') {
+      cautions.push(`Low volatility compression (${regime.volRatio.toFixed(2)}× norm) — avoid breakout chasing; Limit/range only.`);
+    }
+    if (session.quality === 'CHOP' && regime.liquidity === 'LOW') {
       cautions.push('Low-volume Asian hours — higher fakeout risk.');
     }
   }
@@ -339,5 +363,6 @@ export function evaluateEntryShield(params: {
     timeStopLabel,
     htf,
     session,
+    regime,
   };
 }

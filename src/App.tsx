@@ -76,9 +76,12 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { WelcomeGate } from './components/WelcomeGate';
 import { AppFooter } from './components/AppFooter';
-import { ShareAppModal } from './components/ShareAppModal';
 import { TradeHelperChat } from './components/TradeHelperChat';
 import { useAppAutoUpdate } from './hooks/useAppAutoUpdate';
+
+const ShareAppModal = lazy(() =>
+  import('./components/ShareAppModal').then((m) => ({ default: m.ShareAppModal })),
+);
 
 const LiveChartsView = lazy(() => import('./components/LiveChartsView').then((m) => ({ default: m.LiveChartsView })));
 const AlgoBotView = lazy(() => import('./components/AlgoBotView').then((m) => ({ default: m.AlgoBotView })));
@@ -178,7 +181,7 @@ function DuncansLedgerApp() {
     return saved === 'light' ? 'paper' : 'emerald';
   });
   const [ambientMotion, setAmbientMotion] = useState<boolean>(() =>
-    loadLocal<boolean>(LS_KEYS.ambientMotion, true),
+    loadLocal<boolean>(LS_KEYS.ambientMotion, false),
   );
   const [activeView, setActiveView] = useState<AppView>('overview');
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -1192,7 +1195,11 @@ function DuncansLedgerApp() {
           }}
           onOpenShare={() => setShareOpen(true)}
         />
-        <ShareAppModal open={shareOpen} onClose={() => setShareOpen(false)} />
+        {shareOpen && (
+          <Suspense fallback={null}>
+            <ShareAppModal open={shareOpen} onClose={() => setShareOpen(false)} />
+          </Suspense>
+        )}
         <OfflineIndicator />
       </>
     );
@@ -1564,7 +1571,11 @@ function DuncansLedgerApp() {
       </div>
 
       {/* Mobile bottom nav, offline status, toast & floating Duncan chat */}
-      <ShareAppModal open={shareOpen} onClose={() => setShareOpen(false)} />
+      {shareOpen && (
+        <Suspense fallback={null}>
+          <ShareAppModal open={shareOpen} onClose={() => setShareOpen(false)} />
+        </Suspense>
+      )}
       <MobileBottomNav activeView={activeView} onSelectView={setActiveView} />
       <OfflineIndicator />
       <TradeHelperChat context={helperContext} />

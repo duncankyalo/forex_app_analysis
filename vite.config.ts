@@ -48,10 +48,20 @@ export default defineConfig(() => {
           clientsClaim: true,
           skipWaiting: true,
           cleanupOutdatedCaches: true,
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/api\//],
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          // Keep initial PWA precache light; lazy route chunks & charts cache on demand
+          globPatterns: ['index.html', 'manifest.webmanifest', 'icon.svg', 'apple-touch-icon.png', 'pwa-*.png', 'assets/index-*.css'],
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/.*\.js$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'app-js-chunks',
+                expiration: { maxEntries: 40, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -115,13 +125,17 @@ export default defineConfig(() => {
       },
     },
     build: {
-      chunkSizeWarningLimit: 900,
+      target: 'es2020',
+      cssMinify: true,
+      chunkSizeWarningLimit: 700,
       rollupOptions: {
         output: {
           manualChunks(id: string) {
             if (id.includes('node_modules')) {
               if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
-              if (id.includes('firebase')) return 'vendor-firebase';
+              if (id.includes('@firebase/firestore') || id.includes('firebase/firestore')) return 'vendor-firestore';
+              if (id.includes('@firebase/auth') || id.includes('firebase/auth')) return 'vendor-auth';
+              if (id.includes('firebase')) return 'vendor-firebase-core';
               if (id.includes('lucide-react')) return 'vendor-icons';
               if (id.includes('react-dom') || id.includes('/react/')) return 'vendor-react';
             }

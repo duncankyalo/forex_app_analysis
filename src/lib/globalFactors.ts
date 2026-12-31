@@ -291,6 +291,69 @@ export function getPairCurrentSlotRating(pair: ForexPair, nowMs: number): {
   };
 }
 
+function parseEatRanges(label: string): Array<[number, number]> {
+  const cleaned = label.replace(/EAT/gi, '');
+  const parts = cleaned.split('&');
+  const ranges: Array<[number, number]> = [];
+  for (const part of parts) {
+    const m = part.match(/(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})/);
+    if (!m) continue;
+    const startMin = Number(m[1]) * 60 + Number(m[2]);
+    let endMin = Number(m[3]) * 60 + Number(m[4]);
+    if (endMin <= startMin) endMin += 1440;
+    ranges.push([startMin, endMin]);
+  }
+  return ranges;
+}
+
+function fmtMinsShort(mins: number): string {
+  const safe = Math.max(0, Math.round(mins));
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  if (h <= 0) return `${m}m`;
+  if (m === 0) return `${h}h`;
+  return `${h}h ${m}m`;
+}
+
+function evalWindowSet(ranges: Array<[number, number]>, nowMin: number): { active: boolean; label: string } {
+  if (ranges.length === 0) return { active: false, label: '—' };
+  for (const [s, e] of ranges) {
+    const check = nowMin < s && e > 1440 ? nowMin + 1440 : nowMin;
+    if (check >= s && check < e) {
+      return { active: true, label: `${fmtMinsShort(e - check)} left` };
+    }
+  }
+  let soonest = Infinity;
+  for (const [s] of ranges) {
+    const diff = s >= nowMin ? s - nowMin : 1440 - nowMin + s;
+    if (diff < soonest) soonest = diff;
+  }
+  return { active: false, label: `in ${fmtMinsShort(soonest)}` };
+}
+
+export function getSessionWindowCountdown(
+  pair: ForexPair,
+  nowMs: number,
+): {
+  inBest: boolean;
+  bestTimerLabel: string;
+  inAvoid: boolean;
+  avoidTimerLabel: string;
+} {
+  const eatMs = nowMs + 3 * 3600_000;
+  const d = new Date(eatMs);
+  const nowMin = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const w = PAIR_TRADING_WINDOWS[pair];
+  const best = evalWindowSet(parseEatRanges(w.bestWindowEat), nowMin);
+  const avoid = evalWindowSet(parseEatRanges(w.avoidWindowEat), nowMin);
+  return {
+    inBest: best.active,
+    bestTimerLabel: best.label,
+    inAvoid: avoid.active,
+    avoidTimerLabel: avoid.label,
+  };
+}
+
 export async function fetchGlobalFactors(): Promise<GlobalFactorsPayload> {
   const resp = await fetch('/api/global-factors', { cache: 'no-store' });
   if (!resp.ok) {

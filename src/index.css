@@ -164,104 +164,28 @@
   transition: background-color 0.4s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.35s ease;
 }
 
-/* Live Ambient Theme Backdrop — GPU compositor-only transforms */
-@keyframes aitkenDriftA {
-  0%, 100% {
-    transform: translate3d(-4%, -2%, 0) scale(1);
-    opacity: 0.9;
-  }
-  50% {
-    transform: translate3d(7%, 5%, 0) scale(1.12);
-    opacity: 1;
-  }
-}
-
-@keyframes aitkenDriftB {
-  0%, 100% {
-    transform: translate3d(4%, 2%, 0) scale(1.06);
-    opacity: 0.78;
-  }
-  50% {
-    transform: translate3d(-6%, -5%, 0) scale(0.96);
-    opacity: 0.96;
-  }
-}
-
-@keyframes aitkenSwatchFlow {
-  0% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
-}
-
+/* Low-power static ambient theme backdrop (zero continuous GPU blur/compositor drain) */
 .live-theme-backdrop {
   position: fixed;
   inset: 0;
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
+  background-image:
+    radial-gradient(ellipse 58% 48% at 10% 4%, var(--aura-1) 0%, transparent 72%),
+    radial-gradient(ellipse 52% 46% at 92% 96%, var(--aura-2) 0%, transparent 70%),
+    radial-gradient(ellipse 40% 34% at 54% 40%, var(--aura-3) 0%, transparent 72%);
+  opacity: 0.72;
 }
 
 .live-theme-orb-a,
 .live-theme-orb-b,
 .live-theme-orb-c {
-  position: absolute;
-  border-radius: 9999px;
-  will-change: transform, opacity;
-  filter: blur(78px);
-}
-
-.live-theme-orb-a {
-  width: 56vw;
-  height: 56vw;
-  max-width: 780px;
-  max-height: 780px;
-  top: -22%;
-  left: -10%;
-  background: radial-gradient(circle, var(--aura-1) 0%, transparent 68%);
-  animation: aitkenDriftA 18s ease-in-out infinite;
-}
-
-.live-theme-orb-b {
-  width: 50vw;
-  height: 50vw;
-  max-width: 700px;
-  max-height: 700px;
-  bottom: -24%;
-  right: -8%;
-  background: radial-gradient(circle, var(--aura-2) 0%, transparent 68%);
-  animation: aitkenDriftB 22s ease-in-out infinite;
-}
-
-.live-theme-orb-c {
-  width: 38vw;
-  height: 38vw;
-  max-width: 520px;
-  max-height: 520px;
-  top: 28%;
-  left: 44%;
-  background: radial-gradient(circle, var(--aura-3) 0%, transparent 70%);
-  animation: aitkenDriftA 26s ease-in-out infinite reverse;
-}
-
-[data-ambient="off"] .live-theme-orb-a,
-[data-ambient="off"] .live-theme-orb-b,
-[data-ambient="off"] .live-theme-orb-c {
-  animation: none;
+  display: none;
 }
 
 .live-theme-swatch {
-  background-size: 200% 200%;
-  animation: aitkenSwatchFlow 6s ease infinite;
-}
-
-[data-ambient="off"] .live-theme-swatch {
-  animation: none;
+  background-size: 100% 100%;
 }
 
 /* Warm, distinct non-blue ambient backdrops per page */

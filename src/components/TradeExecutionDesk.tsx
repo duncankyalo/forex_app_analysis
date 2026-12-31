@@ -24,6 +24,7 @@ import {
   formatPrice,
 } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
+import type { VolLiqAssessment } from '../lib/volatilityLiquidity';
 
 export type TradeDurationId = 'seconds' | 'minutes' | 'hours' | 'weeks' | 'months';
 
@@ -84,6 +85,7 @@ interface TradeExecutionDeskProps {
   horizons: HorizonAllocation[];
   nowUtc: Date;
   onRecordClosedPaperTrade: (result: ClosedGuardedTradeResult) => void;
+  volLiq?: VolLiqAssessment | null;
 }
 
 const BROKER_OPTIONS = [
@@ -245,6 +247,7 @@ export function TradeExecutionDesk({
   horizons,
   nowUtc,
   onRecordClosedPaperTrade,
+  volLiq,
 }: TradeExecutionDeskProps) {
   const [selectedBroker, setSelectedBroker] = useState<'Standard' | 'ECN'>('Standard');
   const [selectedDuration, setSelectedDuration] = useState<TradeDurationId>('minutes');
@@ -719,6 +722,45 @@ export function TradeExecutionDesk({
         </div>
       </div>
 
+      {volLiq && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-[11px] ${
+            volLiq.verdict === 'TRADE'
+              ? 'border-emerald-500/35 bg-emerald-500/[0.07]'
+              : volLiq.verdict === 'SELECTIVE'
+                ? 'border-teal-500/35 bg-teal-500/[0.07]'
+                : volLiq.verdict === 'WAIT'
+                  ? 'border-amber-500/35 bg-amber-500/[0.07]'
+                  : 'border-rose-500/35 bg-rose-500/[0.07]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-1.5 font-mono">
+            <span
+              className={`px-1.5 py-0.5 rounded font-bold text-[10px] leading-none ${
+                volLiq.verdict === 'TRADE'
+                  ? 'bg-emerald-600 text-white'
+                  : volLiq.verdict === 'SELECTIVE'
+                    ? 'bg-teal-600 text-white'
+                    : volLiq.verdict === 'WAIT'
+                      ? 'bg-amber-500 text-stone-950'
+                      : 'bg-rose-600 text-white'
+              }`}
+            >
+              {volLiq.verdict}
+            </span>
+            <span className="font-semibold text-stone-800 dark:text-stone-100">
+              V:{volLiq.volatility} · L:{volLiq.liquidity}
+            </span>
+            <span className="text-stone-600 dark:text-stone-300 font-sans">
+              {volLiq.regimeTag} — {volLiq.entryAdvice}
+            </span>
+          </div>
+          <span className="font-mono text-[10px] font-semibold text-stone-700 dark:text-stone-200 whitespace-nowrap">
+            {volLiq.playstyle} · {volLiq.sizeHint}
+          </span>
+        </div>
+      )}
+
       {/* Standard Account Live Bid / Ask / Spread & Order Type */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-3 border-t border-stone-200 dark:border-white/10 text-xs">
         <div className="lg:col-span-5 grid grid-cols-3 rounded-md border border-stone-200 dark:border-white/10 overflow-hidden bg-white dark:bg-black/35">
@@ -981,7 +1023,7 @@ export function TradeExecutionDesk({
                   : 'bg-rose-600 hover:bg-rose-500'
               }`}
             >
-              Execute Paper {orderSide} · {customLots.toFixed(2)} lots ({chosenStepLabel})
+              Log {orderSide} Setup · {customLots.toFixed(2)} lots ({chosenStepLabel})
             </button>
           </div>
         </div>
@@ -1237,7 +1279,7 @@ export function TradeExecutionDesk({
       <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-stone-800 dark:text-stone-100">
-            Active Monitored Paper Trades ({openTrades.length})
+            Active Monitored Trades ({openTrades.length})
           </span>
           {openTrades.length > 0 && (
             <button
@@ -1253,7 +1295,7 @@ export function TradeExecutionDesk({
 
         {openTrades.length === 0 ? (
           <p className="text-xs text-stone-500 dark:text-stone-400">
-            No active paper positions right now. Pick a window above (<strong>Seconds</strong>, <strong>Minutes</strong>, <strong>Hours</strong>, <strong>Weeks</strong>, or <strong>Months</strong>), toggle <strong>BUY</strong> or <strong>SELL</strong>, and tap <strong>Execute Paper {orderSide}</strong> to watch the live countdown, paper P&amp;L, and automatic loss-prevention kill switch.
+            No active positions right now. Pick a window above (<strong>Seconds</strong>, <strong>Minutes</strong>, <strong>Hours</strong>, <strong>Weeks</strong>, or <strong>Months</strong>), toggle <strong>BUY</strong> or <strong>SELL</strong>, and tap <strong>Log {orderSide} Setup</strong> to track the countdown, P&amp;L, and automatic stop guard.
           </p>
         ) : (
           <div className="space-y-2">
@@ -1311,7 +1353,7 @@ export function TradeExecutionDesk({
 
                   <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
                     <div className="text-right">
-                      <div className="text-[10px] text-stone-500">Paper P&amp;L</div>
+                      <div className="text-[10px] text-stone-500">Open P&amp;L</div>
                       <div
                         className={`font-mono text-sm font-bold tabular-nums ${
                           t.floatingPnl > 0
