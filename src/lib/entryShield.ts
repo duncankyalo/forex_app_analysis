@@ -36,6 +36,8 @@ export interface EntryShieldEvaluation {
   htf: HtfCheckResult;
   session: SessionInfo;
   regime: VolLiqAssessment;
+  planDirection: 'BUY' | 'SELL';
+  isHtfGuided: boolean;
 }
 
 const INTERVAL_SECONDS: Record<ScalpInterval, number> = {
@@ -246,14 +248,31 @@ export function evaluateEntryShield(params: {
   const effectiveSpreadPips = regime.effectiveSpreadPips;
   const spreadPrice = effectiveSpreadPips * spec.pipSize;
   const effectiveSpreadToTargetPct = Math.round((effectiveSpreadPips / Math.max(0.5, signal.tpPips)) * 100);
-  const dirSign = signal.action === 'SELL' ? -1 : 1;
+  // Derive planning direction honestly:
+  // If active signal is BUY/SELL, use it. If WAIT, follow HTF anchor majority so levels don't point backward against 4H/1D trend.
+  let planDirection: 'BUY' | 'SELL' = signal.action === 'SELL' ? 'SELL' : 'BUY';
+  let isHtfGuided = false;
+  if (signal.action === 'WAIT') {
+    const htfBuy = htf.anchors.filter((a) => a.action === 'BUY').length;
+    const htfSell = htf.anchors.filter((a) => a.action === 'SELL').length;
+    if (htfSell > htfBuy) {
+      planDirection = 'SELL';
+      isHtfGuided = true;
+    } else if (htfBuy > htfSell) {
+      planDirection = 'BUY';
+      isHtfGuided = true;
+    } else {
+      planDirection = signal.sellVotes > signal.buyVotes ? 'SELL' : 'BUY';
+    }
+  }
+  const dirSign = planDirection === 'SELL' ? -1 : 1;
   const pullbackTarget =
-    signal.action === 'SELL'
+    planDirection === 'SELL'
       ? Math.max(signal.entryPrice, signal.emaFast)
       : Math.min(signal.entryPrice, signal.emaFast);
   const pullbackOffset = Math.max(atrPrice * 0.25, spreadPrice * 1.1);
   const pullbackLimitPrice = Number(
-    (signal.action === 'SELL'
+    (planDirection === 'SELL'
       ? Math.max(pullbackTarget, signal.entryPrice + pullbackOffset * 0.6)
       : Math.min(pullbackTarget, signal.entryPrice - pullbackOffset * 0.6)
     ).toFixed(spec.decimals),
@@ -364,5 +383,7 @@ export function evaluateEntryShield(params: {
     htf,
     session,
     regime,
+    planDirection,
+    isHtfGuided,
   };
 }

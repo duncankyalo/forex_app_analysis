@@ -231,10 +231,34 @@ export function LiveChartsView({
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [liveSpreadPips, setLiveSpreadPips] = useState<number | null>(null);
   const [showFsShield, setShowFsShield] = useState(false);
+  const [tvCopilotOpen, setTvCopilotOpen] = useState(true);
+  const [copiedLvl, setCopiedLvl] = useState<string>('');
+  const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('aitken_loss_cooldown_until_v1');
+      const num = raw ? Number(raw) : 0;
+      return Number.isFinite(num) && num > Date.now() ? num : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const stableRef = useRef<{ key: string; sinceMs: number }>({
+    key: '',
+    sinceMs: Date.now(),
+  });
 
   useEffect(() => {
     setLiveSpreadPips(null);
   }, [signalPair]);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(LS_CHART_ENGINE_KEY);
+      if (saved === 'tradingview' || saved === 'mt5') return;
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -249,11 +273,19 @@ export function LiveChartsView({
   const tvSymbol = LIVE_FEED_SYMBOLS[signalPair];
 
   useEffect(() => {
+    const tickMs = fullScreen ? 1000 : 10_000;
     const t = window.setInterval(() => {
       if (!document.hidden) setNowMs(Date.now());
-    }, 10_000);
-    return () => window.clearInterval(t);
-  }, []);
+    }, tickMs);
+    const onVis = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [fullScreen]);
 
   useEffect(() => {
     let active = true;
@@ -370,6 +402,30 @@ export function LiveChartsView({
         : volLiq?.verdict === 'WAIT'
           ? 'border-amber-500/45 bg-amber-500/15 text-amber-800 dark:text-amber-300'
           : 'border-rose-500/45 bg-rose-500/15 text-rose-700 dark:text-rose-300';
+  const startCooldown = (minutes: number) => {
+    const until = Date.now() + minutes * 60_000;
+    setCooldownUntilMs(until);
+    try {
+      localStorage.setItem('aitken_loss_cooldown_until_v1', String(until));
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const clearCooldown = () => {
+    setCooldownUntilMs(0);
+    try {
+      localStorage.removeItem('aitken_loss_cooldown_until_v1');
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const sigKey = `${signalPair}|${activeScalpIv}|${activeSignal?.action ?? 'WAIT'}`;
+  if (stableRef.current.key !== sigKey) {
+    stableRef.current = { key: sigKey, sinceMs: Date.now() };
+  }
+  const stabilitySeconds = Math.max(0, Math.floor((nowMs - stableRef.current.sinceMs) / 1000));
+  const cooldownSecondsLeft = Math.max(0, Math.ceil((cooldownUntilMs - nowMs) / 1000));
+
   const shieldOverlay = useMemo(() => {
     if (!activeSignal) return null;
     const ev = evaluateEntryShield({
@@ -379,17 +435,22 @@ export function LiveChartsView({
       matrixSignals,
       nowMs,
       marketClosed: Boolean(activePayload?.marketClosed),
-      stabilitySeconds: 60,
+      stabilitySeconds,
       requiredStabilitySeconds: 60,
-      cooldownSecondsLeft: 0,
+      cooldownSecondsLeft,
       liveSpreadPips,
     });
     return {
       verdict: ev.verdict,
       verdictTitle: ev.verdictTitle,
+      planDirection: ev.planDirection,
+      isHtfGuided: ev.isHtfGuided,
       htfStatus: ev.htf.status,
+      htfAnchors: ev.htf.anchors,
       inCloseWindow: ev.inCloseWindow,
       candleCloseLabel: formatCountdown(ev.candleCloseSecondsLeft),
+      stabilitySeconds,
+      requiredStabilitySeconds: 60,
       pullbackLimitPrice: ev.pullbackLimitPrice,
       confirmStopPrice: ev.confirmStopPrice,
       breakEvenPrice: ev.breakEvenPrice,
@@ -397,8 +458,23 @@ export function LiveChartsView({
       isChasing: ev.isChasing,
       stretchAtr: ev.stretchAtr,
       sessionQuality: ev.session.quality,
+      sessionLabel: ev.session.label,
+      sessionEatWindow: ev.session.eatWindow,
+      cooldownSecondsLeft,
+      onStartCooldown: startCooldown,
+      onClearCooldown: clearCooldown,
     };
-  }, [activeSignal, signalPair, activeScalpIv, matrixSignals, nowMs, activePayload?.marketClosed, liveSpreadPips]);
+  }, [
+    activeSignal,
+    signalPair,
+    activeScalpIv,
+    matrixSignals,
+    nowMs,
+    activePayload?.marketClosed,
+    stabilitySeconds,
+    cooldownSecondsLeft,
+    liveSpreadPips,
+  ]);
   const compactBest = pairWin.bestWindowEat.replace(/\s*EAT/gi, '').replace(/:00/g, '').replace(/\s*&\s*/g, '/');
   const compactAvoid = pairWin.avoidWindowEat.replace(/\s*EAT/gi, '').replace(/:00/g, '').replace(/\s*&\s*/g, '/');
 
@@ -677,14 +753,26 @@ export function LiveChartsView({
         ref={chartShellRef}
         className={
           fullScreen
-            ? 'fixed inset-0 z-50 flex flex-col bg-white dark:bg-[#0b0c0b]'
+            ? 'fixed inset-0 z-50 h-[100dvh] w-screen overflow-hidden flex flex-col bg-white dark:bg-[#0b0c0b]'
             : 'relative'
         }
       >
         {fullScreen && (
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-black/70">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-xs font-bold text-stone-900 dark:text-stone-100">
+              <select
+                aria-label="Select trading pair"
+                value={signalPair}
+                onChange={(e) => onSelectSignalPair(e.target.value as ForexPair)}
+                className="md:hidden px-2 py-0.5 text-xs font-mono font-bold rounded border border-amber-500/60 bg-white dark:bg-black/60 text-stone-900 dark:text-stone-100"
+              >
+                {ALL_PAIRS.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+              <span className="hidden md:inline font-mono text-xs font-bold text-stone-900 dark:text-stone-100">
                 {signalPair}
               </span>
               <span className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${actionClass}`}>
@@ -868,6 +956,187 @@ export function LiveChartsView({
             tall={tallMode}
           />
         )}
+
+        {/* Full Screen 4-Tile Entry Co-Pilot Dock for TradingView mode (MT5 renders its own one-tap version) */}
+        {fullScreen && chartEngine === 'tradingview' && shieldOverlay && (() => {
+          const holdPct = Math.min(
+            100,
+            Math.round((shieldOverlay.stabilitySeconds / Math.max(1, shieldOverlay.requiredStabilitySeconds)) * 100),
+          );
+          const dir = shieldOverlay.planDirection;
+          const locked = shieldOverlay.cooldownSecondsLeft > 0;
+          const cdMin = Math.floor(shieldOverlay.cooldownSecondsLeft / 60);
+          const cdSec = shieldOverlay.cooldownSecondsLeft % 60;
+          const cdText = `${String(cdMin).padStart(2, '0')}:${String(cdSec).padStart(2, '0')}`;
+          const copyPrice = (tag: string, px: number) => {
+            const val = formatPrice(px, signalPair);
+            if (navigator.clipboard) void navigator.clipboard.writeText(val).catch(() => {});
+            setCopiedLvl(`${tag} ${val}`);
+            window.setTimeout(() => setCopiedLvl(''), 1500);
+          };
+          const dockTone =
+            shieldOverlay.verdict === 'CONFIRMED'
+              ? 'border-emerald-500/50 bg-emerald-500/[0.08]'
+              : shieldOverlay.verdict === 'CAUTION'
+                ? 'border-amber-500/45 bg-amber-500/[0.07]'
+                : 'border-rose-500/45 bg-rose-500/[0.07]';
+          return (
+            <div className={`shrink-0 max-h-[42vh] overflow-y-auto border-t ${dockTone} backdrop-blur-md bg-white/95 dark:bg-[#0d1210]/95`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-stone-200/70 dark:border-white/10 text-[10px] font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`px-1.5 py-0.5 rounded font-bold text-white ${
+                      shieldOverlay.verdict === 'CONFIRMED'
+                        ? 'bg-emerald-600'
+                        : shieldOverlay.verdict === 'CAUTION'
+                          ? 'bg-amber-500 text-stone-950'
+                          : 'bg-rose-600'
+                    }`}
+                  >
+                    {shieldOverlay.verdict === 'CONFIRMED'
+                      ? `GREEN ${dir}`
+                      : shieldOverlay.verdict === 'CAUTION'
+                        ? `PLAN ${dir}`
+                        : 'SHIELD BLOCK'}
+                  </span>
+                  <span className="font-semibold text-stone-800 dark:text-stone-100">
+                    {shieldOverlay.isHtfGuided
+                      ? `HTF-aligned ${dir} plan (active TF is WAIT)`
+                      : shieldOverlay.verdictTitle}
+                  </span>
+                  {copiedLvl && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold">
+                      Copied {copiedLvl}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTvCopilotOpen((v) => !v)}
+                  className="px-2 py-0.5 rounded border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/10 font-sans font-semibold"
+                >
+                  {tvCopilotOpen ? 'Hide Co-Pilot' : 'Show Co-Pilot'}
+                </button>
+              </div>
+
+              {tvCopilotOpen && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 p-2.5 text-[10.5px]">
+                  <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between font-mono">
+                      <span className="font-semibold text-stone-700 dark:text-stone-200 font-sans">Anti-Repaint Timer</span>
+                      <span className={`font-bold ${shieldOverlay.inCloseWindow ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                        {shieldOverlay.inCloseWindow ? 'CLOSE WIN' : 'FORMING'} · {shieldOverlay.candleCloseLabel}
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-stone-200 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${holdPct >= 100 && shieldOverlay.inCloseWindow ? 'bg-emerald-500' : 'bg-amber-500'}`}
+                        style={{ width: `${holdPct}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between font-mono text-[9.5px] text-stone-500 dark:text-stone-400">
+                      <span>Hold {Math.min(shieldOverlay.stabilitySeconds, shieldOverlay.requiredStabilitySeconds)}s/{shieldOverlay.requiredStabilitySeconds}s</span>
+                      <span>{holdPct >= 100 ? 'Stable ✓' : 'Waiting…'}</span>
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-stone-700 dark:text-stone-200">HTF Trend Filter</span>
+                      <span className={`font-mono font-bold ${shieldOverlay.htfStatus === 'ALIGNED' ? 'text-emerald-600 dark:text-emerald-400' : shieldOverlay.htfStatus === 'COUNTER_TREND' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                        {shieldOverlay.htfStatus === 'COUNTER_TREND' ? 'TRAP!' : shieldOverlay.htfStatus}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 font-mono text-[9.5px]">
+                      {shieldOverlay.htfAnchors.map((a) => (
+                        <span
+                          key={a.interval}
+                          className={`px-1.5 py-0.5 rounded border font-bold ${
+                            a.action === 'BUY'
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : a.action === 'SELL'
+                                ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                : 'border-stone-300 dark:border-white/15 text-stone-500 dark:text-stone-400'
+                          }`}
+                        >
+                          {a.interval.toUpperCase()} {a.action ?? '—'}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between font-mono">
+                      <span className="font-semibold text-stone-700 dark:text-stone-200 font-sans">Anti-Chase {dir} (tap to copy)</span>
+                      <span className={`font-bold ${shieldOverlay.isChasing ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                        {shieldOverlay.isChasing ? `CHASING ${shieldOverlay.stretchAtr}×` : 'FAIR ZONE'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 font-mono text-[9.5px]">
+                      <button
+                        type="button"
+                        onClick={() => copyPrice('Limit', shieldOverlay.pullbackLimitPrice)}
+                        className="px-1.5 py-1 rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500 hover:text-stone-950 text-amber-800 dark:text-amber-200 font-bold cursor-pointer truncate"
+                      >
+                        L {formatPrice(shieldOverlay.pullbackLimitPrice, signalPair)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyPrice('Stop', shieldOverlay.confirmStopPrice)}
+                        className="px-1.5 py-1 rounded border border-teal-500/50 bg-teal-500/15 hover:bg-teal-600 hover:text-white text-teal-800 dark:text-teal-200 font-bold cursor-pointer truncate"
+                      >
+                        S {formatPrice(shieldOverlay.confirmStopPrice, signalPair)}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyPrice('BE', shieldOverlay.breakEvenPrice)}
+                        className="px-1.5 py-1 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-600 hover:text-white text-emerald-800 dark:text-emerald-200 font-bold cursor-pointer truncate"
+                      >
+                        BE {formatPrice(shieldOverlay.breakEvenPrice, signalPair)}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between font-mono">
+                      <span className="font-semibold text-stone-700 dark:text-stone-200 font-sans">Session &amp; Cooldown</span>
+                      <span className={`font-bold ${shieldOverlay.sessionQuality === 'BEST' ? 'text-emerald-600 dark:text-emerald-400' : shieldOverlay.sessionQuality === 'GOOD' ? 'text-teal-600 dark:text-teal-400' : shieldOverlay.sessionQuality === 'TRAP' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                        {shieldOverlay.sessionQuality} · T-stop {shieldOverlay.timeStopLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[9.5px] font-mono">
+                      <span className="text-stone-600 dark:text-stone-300 truncate">
+                        {shieldOverlay.sessionLabel.replace(' Active Session', '')}
+                      </span>
+                      {locked ? (
+                        <button
+                          type="button"
+                          onClick={clearCooldown}
+                          className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold whitespace-nowrap cursor-pointer"
+                        >
+                          LOCK {cdText} · Reset
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {[15, 30, 60].map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => startCooldown(m)}
+                              className="px-1.5 py-0.5 rounded border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-semibold cursor-pointer"
+                            >
+                              {m}m
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Synced Entry Shield (Green/Red Entry Bar) right under the live chart */}

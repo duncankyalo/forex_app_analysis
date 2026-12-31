@@ -631,21 +631,21 @@ export function EntryShieldPanel({
             </span>
           </div>
           <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-stone-600 dark:text-stone-300">
-            <span>Limit pullback:</span>
+            <span>Limit pullback ({shield.planDirection}):</span>
             <span className="text-right font-semibold text-stone-900 dark:text-stone-100">
               {formatPrice(shield.pullbackLimitPrice, pair)}
             </span>
-            <span>Breakout stop:</span>
+            <span>Breakout stop ({shield.planDirection}):</span>
             <span className="text-right font-semibold text-stone-900 dark:text-stone-100">
               {formatPrice(shield.confirmStopPrice, pair)}
             </span>
-            <span>Move SL to BE:</span>
+            <span>Move SL to BE ({shield.planDirection}):</span>
             <span className="text-right font-semibold text-teal-600 dark:text-teal-400">
               {formatPrice(shield.breakEvenPrice, pair)}
             </span>
           </div>
           <p className="text-[10px] text-stone-500 dark:text-stone-400">
-            Time-stop: exit if stalled after <strong>{shield.timeStopLabel}</strong>.
+            {shield.isHtfGuided ? `Aligned to HTF ${shield.planDirection}. ` : ''}Time-stop: exit if stalled after <strong>{shield.timeStopLabel}</strong>.
           </p>
         </div>
 

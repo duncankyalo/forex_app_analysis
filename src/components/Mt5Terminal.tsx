@@ -72,9 +72,14 @@ interface Mt5TerminalProps {
   shieldOverlay?: {
     verdict: 'CONFIRMED' | 'CAUTION' | 'BLOCKED';
     verdictTitle: string;
+    planDirection: 'BUY' | 'SELL';
+    isHtfGuided: boolean;
     htfStatus: string;
+    htfAnchors: Array<{ interval: ScalpInterval; action: 'BUY' | 'SELL' | 'WAIT' | null }>;
     inCloseWindow: boolean;
     candleCloseLabel: string;
+    stabilitySeconds: number;
+    requiredStabilitySeconds: number;
     pullbackLimitPrice: number;
     confirmStopPrice: number;
     breakEvenPrice: number;
@@ -82,6 +87,11 @@ interface Mt5TerminalProps {
     isChasing: boolean;
     stretchAtr: number;
     sessionQuality: string;
+    sessionLabel: string;
+    sessionEatWindow: string;
+    cooldownSecondsLeft: number;
+    onStartCooldown?: (minutes: number) => void;
+    onClearCooldown?: () => void;
   } | null;
 }
 
@@ -168,6 +178,7 @@ export function Mt5Terminal({
   const [editingTicket, setEditingTicket] = useState<number | null>(null);
   const [editSl, setEditSl] = useState<string>('');
   const [editTp, setEditTp] = useState<string>('');
+  const [copilotOpen, setCopilotOpen] = useState(true);
 
   // Order ticket state
   const [orderMode, setOrderMode] = useState<'market' | 'pending'>('market');
@@ -824,6 +835,87 @@ export function Mt5Terminal({
     [editSl, editTp, showNotice],
   );
 
+  const placeQuickPending = useCallback(
+    (kind: 'limit' | 'stop') => {
+      if (!shieldOverlay) return;
+      if (shieldOverlay.cooldownSecondsLeft > 0) {
+        showNotice(`Cooldown active — wait or press Reset before placing orders.`);
+        return;
+      }
+      const spec = PAIR_SPECS[signalPair];
+      const dir = shieldOverlay.planDirection;
+      const triggerRaw =
+        kind === 'limit' ? shieldOverlay.pullbackLimitPrice : shieldOverlay.confirmStopPrice;
+      const triggerPrice = Number(triggerRaw.toFixed(spec.decimals));
+      const type: Mt5PendingType =
+        dir === 'BUY'
+          ? kind === 'limit'
+            ? 'BUY_LIMIT'
+            : 'BUY_STOP'
+          : kind === 'limit'
+            ? 'SELL_LIMIT'
+            : 'SELL_STOP';
+
+      // Keep user's manual lot size untouched; attach active SL/TP preset (defaults to Model Auto SL/TP)
+      const lots = Math.max(0.01, Math.min(20, Number(lotSize.toFixed(2))));
+      const slPips = activePreset.slPips > 0 ? activePreset.slPips : 0;
+      const tpPips = activePreset.tpPips > 0 ? activePreset.tpPips : 0;
+      const sl =
+        slPips > 0
+          ? Number((dir === 'BUY' ? triggerPrice - slPips * spec.pipSize : triggerPrice + slPips * spec.pipSize).toFixed(spec.decimals))
+          : null;
+      const tp =
+        tpPips > 0
+          ? Number((dir === 'BUY' ? triggerPrice + tpPips * spec.pipSize : triggerPrice - tpPips * spec.pipSize).toFixed(spec.decimals))
+          : null;
+
+      setAccount((prev) => ({
+        ...prev,
+        nextTicket: prev.nextTicket + 1,
+        pendingOrders: [
+          {
+            ticket: prev.nextTicket,
+            pair: signalPair,
+            type,
+            lots,
+            triggerPrice,
+            sl,
+            tp,
+            createdAt: new Date().toISOString(),
+          },
+          ...prev.pendingOrders,
+        ],
+      }));
+      showNotice(
+        `Placed ${pendingLabel(type)} ${lots.toFixed(2)} ${signalPair} @ ${formatPrice(triggerPrice, signalPair)}` +
+          (sl ? ` · SL ${formatPrice(sl, signalPair)}` : '') +
+          (tp ? ` · TP ${formatPrice(tp, signalPair)}` : ''),
+      );
+    },
+    [shieldOverlay, signalPair, lotSize, activePreset, showNotice],
+  );
+
+  const movePairSlToBe = useCallback(() => {
+    const spec = PAIR_SPECS[signalPair];
+    const openOnPair = account.positions.filter((p) => p.pair === signalPair);
+    if (openOnPair.length === 0) {
+      showNotice(`No open ${signalPair} position to move SL to BE.`);
+      return;
+    }
+    const pad = activeQuotes.spreadPips * spec.pipSize;
+    setAccount((prev) => ({
+      ...prev,
+      positions: prev.positions.map((p) => {
+        if (p.pair !== signalPair) return p;
+        const bePrice = Number(
+          (p.side === 'BUY' ? p.openPrice + pad : p.openPrice - pad).toFixed(spec.decimals),
+        );
+        return { ...p, sl: bePrice };
+      }),
+    }));
+    showNotice(`Moved SL to Break-Even (+spread cushion) on ${openOnPair.length} ${signalPair} trade${openOnPair.length === 1 ? '' : 's'}`);
+  }, [signalPair, account.positions, activeQuotes.spreadPips, showNotice]);
+
   const resetPracticeAccount = useCallback(
     (balanceUsd: number) => {
       setAccount(createInitialMt5Account(balanceUsd));
@@ -1269,17 +1361,18 @@ export function Mt5Terminal({
       }
     }
 
-    // Entry Shield Anti-Chase Lines directly on the candles (Limit pullback, Breakout stop, Move SL to BE)
+    // Entry Shield Anti-Chase Lines directly on the candles (direction-aligned to active signal or HTF)
     if (shieldOverlay) {
       const midRef = displayQuotes.mid || spec.referencePrice;
       const nearChart = (px: number) =>
         Number.isFinite(px) && px > 0 && Math.abs(px - midRef) <= Math.max(baseSpan * 1.6, spec.pipSize * 40);
+      const dirTag = shieldOverlay.planDirection;
       if (nearChart(shieldOverlay.pullbackLimitPrice)) {
         drawOrderLine(
           shieldOverlay.pullbackLimitPrice,
           isLight ? '#b45309' : '#f59e0b',
           [5, 4],
-          'Limit',
+          `${dirTag} Limit`,
           formatPrice(shieldOverlay.pullbackLimitPrice, signalPair),
           false,
         );
@@ -1289,7 +1382,7 @@ export function Mt5Terminal({
           shieldOverlay.confirmStopPrice,
           isLight ? '#0f766e' : '#2dd4bf',
           [4, 4],
-          'Stop',
+          `${dirTag} Stop`,
           formatPrice(shieldOverlay.confirmStopPrice, signalPair),
           false,
         );
@@ -1299,7 +1392,7 @@ export function Mt5Terminal({
           shieldOverlay.breakEvenPrice,
           isLight ? '#047857' : '#34d399',
           [2, 3],
-          'BE',
+          `BE (${dirTag})`,
           formatPrice(shieldOverlay.breakEvenPrice, signalPair),
           false,
         );
@@ -1631,7 +1724,7 @@ export function Mt5Terminal({
   }, [signalPair, activeQuotes.mid, lotSize, slMode, ticketSl, ticketTp, account.leverage]);
 
   const chartHeightClass = fullScreen
-    ? 'flex-1 min-h-[280px]'
+    ? 'flex-1 min-h-0'
     : tallMode
       ? 'h-[62vh] min-h-[460px]'
       : 'h-[430px] sm:h-[480px]';
@@ -1817,7 +1910,7 @@ export function Mt5Terminal({
       )}
 
       {/* Main Split: Market Watch Sidebar + MT5 Chart Canvas */}
-      <div className={`flex min-h-0 ${fullScreen ? 'flex-1' : ''}`}>
+      <div className={`flex min-h-0 overflow-hidden ${fullScreen ? 'flex-1' : ''}`}>
         {showMarketWatch && !fullScreen && (
           <aside className="hidden lg:flex w-56 shrink-0 flex-col border-r border-stone-200 dark:border-white/10 bg-stone-50/70 dark:bg-[#0f1412]">
             <div className="px-2.5 py-1.5 border-b border-stone-200 dark:border-white/10 flex items-center justify-between text-[10px] font-mono text-stone-500 dark:text-stone-400">
@@ -1973,8 +2066,8 @@ export function Mt5Terminal({
             </div>
           )}
 
-          {/* Compact Entry Shield On-Chart Status & Levels */}
-          {shieldOverlay && (
+          {/* Compact Entry Shield On-Chart Status (non-fullscreen only; fullscreen uses the interactive Co-Pilot dock below) */}
+          {shieldOverlay && !fullScreen && (
             <div
               className={`absolute left-2 z-10 max-w-[calc(100%-96px)] rounded border px-2 py-1 font-mono text-[9.5px] leading-tight backdrop-blur-sm pointer-events-none ${
                 showOneClick ? 'top-[76px] sm:top-[80px]' : 'top-2'
@@ -1989,9 +2082,9 @@ export function Mt5Terminal({
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
                 <span className="font-bold">
                   {shieldOverlay.verdict === 'CONFIRMED'
-                    ? 'GREEN ENTRY'
+                    ? `GREEN ${shieldOverlay.planDirection}`
                     : shieldOverlay.verdict === 'CAUTION'
-                      ? 'WAIT / LIMIT'
+                      ? `WAIT / ${shieldOverlay.planDirection} LIMIT`
                       : 'BLOCKED'}
                 </span>
                 <span>{shieldOverlay.inCloseWindow ? 'CLOSE WIN' : 'FORMING'} {shieldOverlay.candleCloseLabel}</span>
@@ -2033,6 +2126,235 @@ export function Mt5Terminal({
           )}
         </div>
       </div>
+
+      {/* Creative Full Screen Entry Co-Pilot Dock (4 Interactive Tactical Tiles) */}
+      {fullScreen && shieldOverlay && (() => {
+        const holdPct = Math.min(
+          100,
+          Math.round((shieldOverlay.stabilitySeconds / Math.max(1, shieldOverlay.requiredStabilitySeconds)) * 100),
+        );
+        const dir = shieldOverlay.planDirection;
+        const locked = shieldOverlay.cooldownSecondsLeft > 0;
+        const openOnPairCount = activePositionsOnPair.length;
+        const cdMin = Math.floor(shieldOverlay.cooldownSecondsLeft / 60);
+        const cdSec = shieldOverlay.cooldownSecondsLeft % 60;
+        const cdText = `${String(cdMin).padStart(2, '0')}:${String(cdSec).padStart(2, '0')}`;
+        const dockTone =
+          shieldOverlay.verdict === 'CONFIRMED'
+            ? 'border-emerald-500/50 bg-emerald-500/[0.08]'
+            : shieldOverlay.verdict === 'CAUTION'
+              ? 'border-amber-500/45 bg-amber-500/[0.07]'
+              : 'border-rose-500/45 bg-rose-500/[0.07]';
+        return (
+          <div className={`shrink-0 max-h-[42vh] overflow-y-auto border-t ${dockTone} backdrop-blur-md bg-white/95 dark:bg-[#0d1210]/95`}>
+            {/* Toggle Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1 border-b border-stone-200/70 dark:border-white/10 text-[10px] font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`px-1.5 py-0.5 rounded font-bold text-white ${
+                    shieldOverlay.verdict === 'CONFIRMED'
+                      ? 'bg-emerald-600'
+                      : shieldOverlay.verdict === 'CAUTION'
+                        ? 'bg-amber-500 text-stone-950'
+                        : 'bg-rose-600'
+                  }`}
+                >
+                  {shieldOverlay.verdict === 'CONFIRMED'
+                    ? `GREEN ${dir}`
+                    : shieldOverlay.verdict === 'CAUTION'
+                      ? `PLAN ${dir}`
+                      : 'SHIELD BLOCK'}
+                </span>
+                <span className="font-semibold text-stone-800 dark:text-stone-100">
+                  {shieldOverlay.isHtfGuided
+                    ? `HTF-aligned ${dir} plan (active TF is WAIT)`
+                    : shieldOverlay.verdictTitle}
+                </span>
+                <span className="text-stone-500 dark:text-stone-400">
+                  Lot: <strong>{lotSize.toFixed(2)}</strong> · {activePreset.slPips > 0 ? `SL ${activePreset.slPips}p / TP ${activePreset.tpPips}p` : 'No SL/TP'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCopilotOpen((v) => !v)}
+                className="px-2 py-0.5 rounded border border-stone-300 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/10 font-sans font-semibold"
+              >
+                {copilotOpen ? 'Hide Co-Pilot' : 'Show Co-Pilot'}
+              </button>
+            </div>
+
+            {copilotOpen && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 p-2.5 text-[10.5px]">
+                {/* 1. Anti-Repaint Progress */}
+                <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between font-mono">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200 font-sans">
+                      Anti-Repaint Timer
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        shieldOverlay.inCloseWindow
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {shieldOverlay.inCloseWindow ? 'CLOSE WIN' : 'FORMING'} · {shieldOverlay.candleCloseLabel}
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-stone-200 dark:bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        holdPct >= 100 && shieldOverlay.inCloseWindow ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                      style={{ width: `${holdPct}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between font-mono text-[9.5px] text-stone-500 dark:text-stone-400">
+                    <span>Hold {Math.min(shieldOverlay.stabilitySeconds, shieldOverlay.requiredStabilitySeconds)}s/{shieldOverlay.requiredStabilitySeconds}s</span>
+                    <span>{holdPct >= 100 ? 'Stable ✓' : 'Waiting…'}</span>
+                  </div>
+                </div>
+
+                {/* 2. HTF Trend Filter Pills */}
+                <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200">
+                      HTF Trend Filter
+                    </span>
+                    <span
+                      className={`font-mono font-bold ${
+                        shieldOverlay.htfStatus === 'ALIGNED'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : shieldOverlay.htfStatus === 'COUNTER_TREND'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {shieldOverlay.htfStatus === 'COUNTER_TREND' ? 'TRAP!' : shieldOverlay.htfStatus}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1 font-mono text-[9.5px]">
+                    {shieldOverlay.htfAnchors.map((a) => (
+                      <span
+                        key={a.interval}
+                        className={`px-1.5 py-0.5 rounded border font-bold ${
+                          a.action === 'BUY'
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : a.action === 'SELL'
+                              ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : 'border-stone-300 dark:border-white/15 text-stone-500 dark:text-stone-400'
+                        }`}
+                      >
+                        {a.interval.toUpperCase()} {a.action ?? '—'}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 3. One-Tap Actionable Anti-Chase Orders */}
+                <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between font-mono">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200 font-sans">
+                      One-Tap {dir} Entry
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        shieldOverlay.isChasing
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {shieldOverlay.isChasing ? `CHASING ${shieldOverlay.stretchAtr}×` : 'FAIR ZONE'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 font-mono text-[9.5px]">
+                    <button
+                      type="button"
+                      disabled={locked}
+                      onClick={() => placeQuickPending('limit')}
+                      className="px-1.5 py-1 rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500 hover:text-stone-950 text-amber-800 dark:text-amber-200 font-bold disabled:opacity-40 cursor-pointer truncate"
+                      title={`Place ${dir} LIMIT @ ${formatPrice(shieldOverlay.pullbackLimitPrice, signalPair)} with ${lotSize.toFixed(2)} lots & active SL/TP`}
+                    >
+                      Limit {formatPrice(shieldOverlay.pullbackLimitPrice, signalPair)}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={locked}
+                      onClick={() => placeQuickPending('stop')}
+                      className="px-1.5 py-1 rounded border border-teal-500/50 bg-teal-500/15 hover:bg-teal-600 hover:text-white text-teal-800 dark:text-teal-200 font-bold disabled:opacity-40 cursor-pointer truncate"
+                      title={`Place ${dir} STOP @ ${formatPrice(shieldOverlay.confirmStopPrice, signalPair)} with ${lotSize.toFixed(2)} lots & active SL/TP`}
+                    >
+                      Stop {formatPrice(shieldOverlay.confirmStopPrice, signalPair)}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={movePairSlToBe}
+                      className="px-1.5 py-1 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-600 hover:text-white text-emerald-800 dark:text-emerald-200 font-bold cursor-pointer truncate"
+                      title={
+                        openOnPairCount > 0
+                          ? `Move SL to Break-Even (+spread) on ${openOnPairCount} open ${signalPair} position(s)`
+                          : `Break-Even trigger: ${formatPrice(shieldOverlay.breakEvenPrice, signalPair)} · Time-stop ${shieldOverlay.timeStopLabel}`
+                      }
+                    >
+                      {openOnPairCount > 0 ? 'SL → BE' : `BE ${formatPrice(shieldOverlay.breakEvenPrice, signalPair)}`}
+                    </button>
+                  </div>
+                </div>
+
+                {/* 4. Session & Revenge-Trade Cooldown */}
+                <div className="rounded border border-stone-200 dark:border-white/10 bg-stone-50/90 dark:bg-black/35 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between font-mono">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200 font-sans">
+                      Session &amp; Cooldown
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        shieldOverlay.sessionQuality === 'BEST'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : shieldOverlay.sessionQuality === 'GOOD'
+                            ? 'text-teal-600 dark:text-teal-400'
+                            : shieldOverlay.sessionQuality === 'TRAP'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {shieldOverlay.sessionQuality} · T-stop {shieldOverlay.timeStopLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[9.5px] font-mono">
+                    <span className="text-stone-600 dark:text-stone-300 truncate">
+                      {shieldOverlay.sessionLabel.replace(' Active Session', '')}
+                    </span>
+                    {locked ? (
+                      <button
+                        type="button"
+                        onClick={() => shieldOverlay.onClearCooldown?.()}
+                        className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        LOCK {cdText} · Reset
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {[15, 30, 60].map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => shieldOverlay.onStartCooldown?.(m)}
+                            className="px-1.5 py-0.5 rounded border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-semibold cursor-pointer"
+                            title={`Lock quick entries for ${m} minutes after a loss`}
+                          >
+                            {m}m
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* MT5 Bottom Toolbox Dock */}
       {!fullScreen && (
