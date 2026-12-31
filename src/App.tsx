@@ -78,6 +78,15 @@ import { WelcomeGate } from './components/WelcomeGate';
 import { AppFooter } from './components/AppFooter';
 import { TradeHelperChat } from './components/TradeHelperChat';
 import { useAppAutoUpdate } from './hooks/useAppAutoUpdate';
+import {
+  LS_SCENE_KEY,
+  loadSavedGeo,
+  loadSavedScene,
+  resolveActiveScene,
+  saveGeo,
+  type GeoCoords,
+  type ThemeSceneId,
+} from './lib/themeScenes';
 
 const ShareAppModal = lazy(() =>
   import('./components/ShareAppModal').then((m) => ({ default: m.ShareAppModal })),
@@ -183,6 +192,9 @@ function DuncansLedgerApp() {
   const [ambientMotion, setAmbientMotion] = useState<boolean>(() =>
     loadLocal<boolean>(LS_KEYS.ambientMotion, false),
   );
+  const [scenePref, setScenePref] = useState<ThemeSceneId>(() => loadSavedScene());
+  const [geoCoords, setGeoCoords] = useState<GeoCoords | null>(() => loadSavedGeo());
+  const [sceneNowMs, setSceneNowMs] = useState<number>(() => Date.now());
   const [activeView, setActiveView] = useState<AppView>('overview');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [signalPair, setSignalPair] = useState<ForexPair>('EUR/USD');
@@ -283,6 +295,64 @@ function DuncansLedgerApp() {
       // ignore storage errors
     }
   }, [ambientMotion]);
+
+  // Silently refresh time-of-day scene & GPS solar coordinates in default ('auto') mode
+  useEffect(() => {
+    if (scenePref !== 'auto') return;
+
+    const refreshClock = () => setSceneNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshClock();
+    }, 5 * 60_000);
+    const onVisibility = () => {
+      if (!document.hidden) refreshClock();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    // Silent background GPS read (cached for 6h, low power, zero UI prompts/indicators)
+    const stale = !geoCoords || Date.now() - geoCoords.updatedAt > 6 * 3600_000;
+    if (stale && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const next: GeoCoords = {
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude,
+            updatedAt: Date.now(),
+          };
+          saveGeo(next);
+          setGeoCoords(next);
+          setSceneNowMs(Date.now());
+        },
+        () => {
+          // Silently fall back to device clock & timezone
+        },
+        {
+          enableHighAccuracy: false,
+          timeout: 8000,
+          maximumAge: 6 * 3600_000,
+        },
+      );
+    }
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [scenePref, geoCoords]);
+
+  const activeScene = useMemo(
+    () => resolveActiveScene(scenePref, theme, geoCoords, new Date(sceneNowMs)),
+    [scenePref, theme, geoCoords, sceneNowMs],
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-photo', activeScene ? 'on' : 'off');
+    try {
+      localStorage.setItem(LS_SCENE_KEY, scenePref);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeScene, scenePref]);
 
   // Persist local mode edits
   useEffect(() => {
@@ -1189,6 +1259,10 @@ function DuncansLedgerApp() {
         <WelcomeGate
           liveMarket={liveMarket}
           ownerProfile={ownerProfile}
+          theme={theme}
+          scenePref={scenePref}
+          activeScene={activeScene}
+          onChangeScenePref={setScenePref}
           onUnlocked={(tok) => {
             setAccessToken(tok);
             notify('Welcome to Aitken Trade');
@@ -1207,7 +1281,27 @@ function DuncansLedgerApp() {
 
   return (
     <div className={`relative min-h-screen flex theme-canvas text-stone-900 dark:text-stone-100 page-aura-${activeView}`}>
-      {/* Live animated ambient theme backdrop */}
+      {/* Subtle real-world photography backdrop (balanced wash keeps charts & tables razor-sharp) */}
+      {activeScene && (
+        <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+          <img
+            src={activeScene.src}
+            alt=""
+            referrerPolicy="no-referrer"
+            draggable={false}
+            className="h-full w-full object-cover object-center opacity-[0.16] dark:opacity-[0.20] transition-opacity duration-700"
+          />
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                'linear-gradient(180deg, color-mix(in srgb, var(--app-canvas) 64%, transparent) 0%, color-mix(in srgb, var(--app-canvas) 82%, transparent) 55%, var(--app-canvas) 100%)',
+            }}
+          />
+        </div>
+      )}
+
+      {/* Subtle ambient color wash */}
       <div aria-hidden="true" className="live-theme-backdrop">
         <span className="live-theme-orb-a" />
         <span className="live-theme-orb-b" />
@@ -1392,6 +1486,7 @@ function DuncansLedgerApp() {
               liveDataset={liveDataset}
               onRefreshLiveData={() => void refreshLiveFeeds(true)}
               isRefreshingLive={isRefreshingLive}
+              activeScene={activeScene}
             />
           )}
 
@@ -1550,6 +1645,17 @@ function DuncansLedgerApp() {
                     notify(next ? 'Live theme motion enabled' : 'Theme set to static mode');
                     return next;
                   });
+                }}
+                scenePref={scenePref}
+                onChangeScenePref={(next) => {
+                  setScenePref(next);
+                  notify(
+                    next === 'none'
+                      ? 'Switched to solid color backdrop'
+                      : next === 'auto'
+                        ? 'Auto scene enabled'
+                        : 'Scene backdrop updated',
+                  );
                 }}
                 onClearCachedData={handleClearCachedData}
                 onOpenShare={() => setShareOpen(true)}

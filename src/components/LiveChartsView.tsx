@@ -220,7 +220,13 @@ export function LiveChartsView({
     return 'mt5';
   });
   const [tallMode, setTallMode] = useState(false);
-  const [fullScreen, setFullScreen] = useState(false);
+  const [fullScreen, setFullScreen] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('aitken_charts_fullscreen_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const chartShellRef = useRef<HTMLDivElement | null>(null);
   const [showEma, setShowEma] = useState(true);
   const [showRsi, setShowRsi] = useState(true);
@@ -494,21 +500,67 @@ export function LiveChartsView({
   };
 
   useEffect(() => {
+    try {
+      if (fullScreen) sessionStorage.setItem('aitken_charts_fullscreen_v1', '1');
+      else sessionStorage.removeItem('aitken_charts_fullscreen_v1');
+    } catch {
+      // ignore storage errors
+    }
+  }, [fullScreen]);
+
+  // Keep screen awake on supported devices while Full Screen mode is active
+  useEffect(() => {
+    if (!fullScreen) return;
+    let active = true;
+    let sentinel: { released?: boolean; release: () => Promise<void> } | null = null;
+    const nav = navigator as Navigator & {
+      wakeLock?: {
+        request: (type: 'screen') => Promise<{ released?: boolean; release: () => Promise<void> }>;
+      };
+    };
+
+    const requestLock = async () => {
+      if (!active || document.hidden || !nav.wakeLock?.request) return;
+      try {
+        if (sentinel && !sentinel.released) return;
+        sentinel = await nav.wakeLock.request('screen');
+      } catch {
+        // Wake Lock unsupported, denied, or blocked inside iframe
+      }
+    };
+
+    const onVisibility = () => {
+      if (!document.hidden && active) {
+        void requestLock();
+      }
+    };
+
+    void requestLock();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sentinel && !sentinel.released) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, [fullScreen]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && fullScreen) {
         setFullScreen(false);
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          void document.exitFullscreen().catch(() => {});
+        }
       }
     };
-    const onFsChange = () => {
-      if (!document.fullscreenElement && fullScreen) {
-        setFullScreen(false);
-      }
-    };
+    // Intentionally do NOT exit CSS Full Screen on fullscreenchange:
+    // phone screen locks, notification shades, and app switches drop native
+    // fullscreenElement without the user tapping Exit Full Screen.
     window.addEventListener('keydown', onKeyDown);
-    document.addEventListener('fullscreenchange', onFsChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('fullscreenchange', onFsChange);
     };
   }, [fullScreen]);
 

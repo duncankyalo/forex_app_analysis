@@ -26,6 +26,7 @@ import { MarketTape } from './MarketTape';
 import { PriceAlertsDesk } from './PriceAlertsDesk';
 import { PAIR_TRADING_WINDOWS, getPairCurrentSlotRating } from '../lib/globalFactors';
 import { type VolLiqAssessment, VOL_LIQ_PLAYBOOK } from '../lib/volatilityLiquidity';
+import type { ThemeScene } from '../lib/themeScenes';
 import type {
   AccountCurrency,
   AppView,
@@ -104,6 +105,7 @@ interface OverviewViewProps {
   liveDataset: MultiPairDataset | null;
   onRefreshLiveData: () => void;
   isRefreshingLive: boolean;
+  activeScene?: ThemeScene | null;
 }
 
 export function OverviewView({
@@ -130,6 +132,7 @@ export function OverviewView({
   liveDataset,
   onRefreshLiveData,
   isRefreshingLive,
+  activeScene,
 }: OverviewViewProps) {
   const activeBroker = BROKER_OPTIONS[0];
   const activeDuration = DURATION_OPTIONS[1];
@@ -231,13 +234,38 @@ export function OverviewView({
   return (
     <div className="space-y-6">
       {/* 1. PRIORITY: Compact Header + Live Signal Decision Banner */}
-      <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-4 sm:p-5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-200 dark:border-white/10">
+      <div className="relative overflow-hidden rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-4 sm:p-5 space-y-3">
+        {activeScene && (
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+            <img
+              src={activeScene.src}
+              alt=""
+              referrerPolicy="no-referrer"
+              draggable={false}
+              className="absolute inset-y-0 right-0 h-full w-full sm:w-[68%] object-cover object-center opacity-22 dark:opacity-28"
+            />
+            <div
+              className="absolute inset-0"
+              style={{
+                background:
+                  'linear-gradient(90deg, var(--app-surface) 24%, color-mix(in srgb, var(--app-surface) 78%, transparent) 58%, color-mix(in srgb, var(--app-surface) 44%, transparent) 100%)',
+              }}
+            />
+            <div
+              className="absolute inset-0"
+              style={{
+                background:
+                  'linear-gradient(0deg, var(--app-surface) 0%, transparent 62%)',
+              }}
+            />
+          </div>
+        )}
+        <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-stone-200/80 dark:border-white/10">
           <div>
             <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-stone-900 dark:text-stone-100">
               Trading Desk
             </h1>
-            <p className="text-xs text-stone-500 dark:text-stone-400">
+            <p className="text-xs text-stone-600 dark:text-stone-300/90">
               What to trade now → confirm green bar → size &amp; execute → monitor alerts &amp; journal.
             </p>
           </div>
@@ -300,7 +328,7 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
               <span className="font-semibold text-amber-600 dark:text-amber-400">

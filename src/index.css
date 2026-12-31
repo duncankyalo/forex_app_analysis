@@ -164,6 +164,19 @@
   transition: background-color 0.4s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.35s ease;
 }
 
+/* Natural frosted material over real photography backdrops */
+[data-photo="on"] .theme-sidebar {
+  background-color: color-mix(in srgb, var(--app-sidebar) 84%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+[data-photo="on"] .theme-surface {
+  background-color: color-mix(in srgb, var(--app-surface) 87%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
 /* Low-power static ambient theme backdrop (zero continuous GPU blur/compositor drain) */
 .live-theme-backdrop {
   position: fixed;
@@ -172,9 +185,12 @@
   overflow: hidden;
   pointer-events: none;
   background-image:
-    radial-gradient(ellipse 58% 48% at 10% 4%, var(--aura-1) 0%, transparent 72%),
-    radial-gradient(ellipse 52% 46% at 92% 96%, var(--aura-2) 0%, transparent 70%),
-    radial-gradient(ellipse 40% 34% at 54% 40%, var(--aura-3) 0%, transparent 72%);
+    radial-gradient(ellipse 62% 52% at 8% 4%, var(--aura-1) 0%, transparent 72%),
+    radial-gradient(ellipse 56% 48% at 94% 96%, var(--aura-2) 0%, transparent 70%);
+  opacity: 0.42;
+}
+
+[data-photo="off"] .live-theme-backdrop {
   opacity: 0.72;
 }
 

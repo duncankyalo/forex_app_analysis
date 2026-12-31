@@ -1058,7 +1058,6 @@ export function Mt5Terminal({
     const rightAxisW = W < 520 ? 64 : 76;
     const bottomAxisH = 24;
     const padTop = 12;
-    const padRightBars = 3; // breathing space on right of last candle
     const chartW = Math.max(80, W - rightAxisW);
     const usableH = Math.max(120, H - bottomAxisH - padTop);
 
@@ -1082,7 +1081,8 @@ export function Mt5Terminal({
 
     // Smooth fractional-pixel viewport slice
     const total = bars.length;
-    const count = Math.min(Math.max(18, visibleCountRef.current), Math.max(18, total));
+    const count = Math.min(Math.max(3, visibleCountRef.current), Math.max(3, total));
+    const padRightBars = Math.min(3, Math.max(0.55, count * 0.16)); // keep final bar well-framed when zoomed in
     const maxPan = Math.max(0, total - count);
     const pan = autoScrollRef.current ? 0 : Math.max(0, Math.min(maxPan, panBarsRef.current));
     panBarsRef.current = pan;
@@ -1092,7 +1092,7 @@ export function Mt5Terminal({
     const end = Math.min(total, Math.ceil(rightEdgeFloat));
     const slotW = chartW / (count + padRightBars);
     dragRef.current.slotW = slotW;
-    const bodyW = Math.max(2, Math.floor(slotW * 0.66));
+    const bodyW = Math.max(2, Math.min(96, Math.floor(slotW * 0.66)));
 
     // Calculate price min/max
     let minP = Infinity;
@@ -1146,7 +1146,7 @@ export function Mt5Terminal({
     }
 
     // Vertical grid + time labels
-    const labelEvery = Math.max(4, Math.floor(count / (W < 520 ? 4 : 7)));
+    const labelEvery = Math.max(1, Math.floor(count / (W < 520 ? 4 : 7)));
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (let i = start; i < end; i++) {
@@ -1671,7 +1671,7 @@ export function Mt5Terminal({
     const rightAxisW = canvasSize.w < 520 ? 64 : 76;
     const chartW = Math.max(80, canvasSize.w - rightAxisW);
     const total = bars.length;
-    const count = Math.min(Math.max(18, visibleCountRef.current), Math.max(18, total));
+    const count = Math.min(Math.max(3, visibleCountRef.current), Math.max(3, total));
     const maxPan = Math.max(0, total - count);
 
     if (dragRef.current.active) {
@@ -1688,7 +1688,8 @@ export function Mt5Terminal({
 
     const curPan = autoScrollRef.current ? 0 : panBarsRef.current;
     const leftEdgeFloat = total - curPan - count;
-    const slotW = chartW / (count + 3);
+    const padRightBars = Math.min(3, Math.max(0.55, count * 0.16));
+    const slotW = dragRef.current.slotW || chartW / (count + padRightBars);
     const rawIdx = Math.floor(leftEdgeFloat + x / slotW);
     if (x >= 0 && x <= chartW && rawIdx >= 0 && rawIdx < total) {
       hoverRef.current = { idx: rawIdx, y };
@@ -1704,8 +1705,14 @@ export function Mt5Terminal({
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    const delta = e.deltaY > 0 ? 8 : -8;
-    visibleCountRef.current = Math.max(20, Math.min(200, visibleCountRef.current + delta));
+    const cur = visibleCountRef.current;
+    const step = Math.max(1, Math.round(cur * 0.18));
+    const delta = e.deltaY > 0 ? step : -step;
+    visibleCountRef.current = Math.max(3, Math.min(200, cur + delta));
+    if (delta < 0 && (autoScrollRef.current || panBarsRef.current < 1)) {
+      panBarsRef.current = 0;
+      autoScrollRef.current = true;
+    }
     scheduleDraw();
   };
 
@@ -1787,18 +1794,26 @@ export function Mt5Terminal({
             <button
               type="button"
               onClick={() => {
-                visibleCountRef.current = Math.max(20, visibleCountRef.current - 16);
+                const cur = visibleCountRef.current;
+                const step = cur <= 8 ? 1 : cur <= 16 ? 2 : cur <= 32 ? 4 : cur <= 64 ? 8 : 16;
+                visibleCountRef.current = Math.max(3, cur - step);
+                if (autoScrollRef.current || panBarsRef.current < 1) {
+                  panBarsRef.current = 0;
+                  autoScrollRef.current = true;
+                }
                 scheduleDraw();
               }}
               className="p-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-white/10"
-              title="Zoom In"
+              title="Zoom In (down to 3 bars)"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
               onClick={() => {
-                visibleCountRef.current = Math.min(200, visibleCountRef.current + 16);
+                const cur = visibleCountRef.current;
+                const step = cur < 8 ? 1 : cur < 16 ? 2 : cur < 32 ? 4 : cur < 64 ? 8 : 16;
+                visibleCountRef.current = Math.min(200, cur + step);
                 scheduleDraw();
               }}
               className="p-1 rounded text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-white/10"

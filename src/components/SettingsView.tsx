@@ -17,6 +17,7 @@ import {
   Share2,
 } from 'lucide-react';
 import { CURRENCY_LIST } from '../lib/forexMath';
+import { REAL_SCENES, type ThemeSceneId } from '../lib/themeScenes';
 import type { AccountCurrency, AppTheme, OwnerContactProfile } from '../types/trading';
 import type { AppUpdateStatus } from '../hooks/useAppAutoUpdate';
 
@@ -38,6 +39,8 @@ interface SettingsViewProps {
   onChangeLiveRefreshSeconds: (sec: number) => void;
   ambientMotion: boolean;
   onToggleAmbientMotion: () => void;
+  scenePref: ThemeSceneId;
+  onChangeScenePref: (next: ThemeSceneId) => void;
   onClearCachedData: () => void;
   onOpenShare?: () => void;
 }
@@ -78,6 +81,8 @@ export function SettingsView({
   onChangeLiveRefreshSeconds,
   ambientMotion,
   onToggleAmbientMotion,
+  scenePref,
+  onChangeScenePref,
   onClearCachedData,
   onOpenShare,
 }: SettingsViewProps) {
@@ -350,13 +355,13 @@ export function SettingsView({
 
         {/* Right: Appearance, Performance & Security */}
         <div className="lg:col-span-5 space-y-6">
-          {/* Theme Picker */}
-          <section className="rounded-xl border theme-surface p-6 space-y-4">
+          {/* Backdrop Photography + Color Themes */}
+          <section className="rounded-xl border theme-surface p-6 space-y-5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <Palette className="w-4 h-4 text-amber-500 shrink-0" />
                 <h2 className="font-display text-lg font-semibold text-stone-900 dark:text-stone-50">
-                  Live Stylish Themes
+                  Themes &amp; Scenes
                 </h2>
               </div>
               <button
@@ -368,34 +373,111 @@ export function SettingsView({
                     : 'border-stone-300 dark:border-white/15 text-stone-600 dark:text-stone-400'
                 }`}
               >
-                {ambientMotion ? 'Live Motion: On' : 'Live Motion: Static'}
+                {ambientMotion ? 'Motion: On' : 'Motion: Calm'}
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {THEME_CHOICES.map((opt) => {
-                const active = theme === opt.id;
-                return (
+            {/* Real-World Scene Picker */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-stone-700 dark:text-stone-200">
+                  Backdrop Photography
+                </span>
+                <div className="flex items-center gap-1">
                   <button
-                    key={opt.id}
                     type="button"
-                    onClick={() => onSelectTheme(opt.id)}
-                    className={`p-3 rounded-lg border text-left transition-all ${
-                      active
-                        ? 'border-amber-500 bg-amber-500/10 ring-1 ring-amber-400/40'
-                        : 'border-stone-200 dark:border-white/10 hover:bg-stone-100 dark:hover:bg-white/5'
+                    onClick={() => onChangeScenePref('auto')}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                      scenePref === 'auto'
+                        ? 'bg-stone-900 text-white dark:bg-amber-400 dark:text-stone-950'
+                        : 'text-stone-500 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
                     }`}
                   >
-                    <div className={`h-2 w-full rounded-full mb-2.5 live-theme-swatch ${opt.swatch}`} />
-                    <div className="text-xs font-semibold text-stone-900 dark:text-stone-100">
-                      {opt.label}
-                    </div>
-                    <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-1 leading-snug">
-                      {opt.desc}
-                    </p>
+                    Auto
                   </button>
-                );
-              })}
+                  <button
+                    type="button"
+                    onClick={() => onChangeScenePref('none')}
+                    className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                      scenePref === 'none'
+                        ? 'bg-stone-900 text-white dark:bg-amber-400 dark:text-stone-950'
+                        : 'text-stone-500 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Solid
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                {REAL_SCENES.map((scene) => {
+                  const selected = scenePref === scene.id;
+                  return (
+                    <button
+                      key={scene.id}
+                      type="button"
+                      onClick={() => onChangeScenePref(scene.id)}
+                      className={`group relative aspect-[16/10] w-full overflow-hidden rounded-lg border text-left transition-all ${
+                        selected
+                          ? 'border-amber-500 ring-2 ring-amber-400/50'
+                          : 'border-stone-200 dark:border-white/10 hover:border-amber-400/60'
+                      }`}
+                      style={{ background: scene.fallbackGradient }}
+                    >
+                      <img
+                        src={scene.src}
+                        alt={scene.label}
+                        referrerPolicy="no-referrer"
+                        draggable={false}
+                        className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
+                      <div className="absolute inset-x-0 bottom-0 p-2">
+                        <div className="text-[11px] font-semibold text-white leading-tight truncate">
+                          {scene.label}
+                        </div>
+                        <div className="text-[10px] text-stone-200/85 truncate">
+                          {scene.location}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-stone-500 dark:text-stone-400 leading-relaxed">
+                Auto quietly adjusts to morning, afternoon, and evening at your location.
+              </p>
+            </div>
+
+            <div className="border-t border-stone-200 dark:border-white/10 pt-4">
+              <div className="text-xs font-medium text-stone-700 dark:text-stone-200 mb-2.5">
+                Color Palette
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {THEME_CHOICES.map((opt) => {
+                  const active = theme === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onSelectTheme(opt.id)}
+                      className={`p-3 rounded-lg border text-left transition-all ${
+                        active
+                          ? 'border-amber-500 bg-amber-500/10 ring-1 ring-amber-400/40'
+                          : 'border-stone-200 dark:border-white/10 hover:bg-stone-100 dark:hover:bg-white/5'
+                      }`}
+                    >
+                      <div className={`h-2 w-full rounded-full mb-2.5 live-theme-swatch ${opt.swatch}`} />
+                      <div className="text-xs font-semibold text-stone-900 dark:text-stone-100">
+                        {opt.label}
+                      </div>
+                      <p className="text-[11px] text-stone-500 dark:text-stone-400 mt-1 leading-snug">
+                        {opt.desc}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </section>
 
