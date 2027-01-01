@@ -8,9 +8,7 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { GoogleGenAI } from '@google/genai';
 import {
-  DJANGO_BLUEPRINT_FILES,
-  DJANGO_PROJECT_TREE,
-  DJANGO_SETUP_INSTRUCTIONS,
+  buildDjangoBlueprint,
 } from './server/djangoBlueprint.ts';
 import {
   closePepperstonePosition,
@@ -2256,11 +2254,13 @@ async function verifyVaultPinAsync(submitted: string): Promise<boolean> {
 app.get('/api/django-vault/status', (_req, res) => {
   const envConfigured = Boolean((process.env.DJANGO_CODE_PIN || '').trim());
   const configured = isVaultPinConfigured();
+  const bp = buildDjangoBlueprint();
   res.json({
     configured,
     envConfigured,
     needsSetup: !configured,
-    fileCount: DJANGO_BLUEPRINT_FILES.length,
+    fileCount: bp.files.length,
+    syncedAt: bp.syncedAt,
   });
 });
 
@@ -2332,11 +2332,7 @@ app.get('/api/django-vault/files', (req, res) => {
     res.status(401).json({ error: 'Vault session expired. Enter your lock code again.' });
     return;
   }
-  res.json({
-    tree: DJANGO_PROJECT_TREE,
-    setup: DJANGO_SETUP_INSTRUCTIONS,
-    files: DJANGO_BLUEPRINT_FILES,
-  });
+  res.json(buildDjangoBlueprint());
 });
 
 // ---------------------------------------------------------------------------

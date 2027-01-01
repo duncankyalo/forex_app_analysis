@@ -1,6 +1,5 @@
 import type { AccountCurrency, EconomicEvent, ForexPair, HorizonAllocation, JournalEntry } from '../types/trading';
 import {
-  ECONOMIC_EVENTS,
   PAIR_SPECS,
   calculatePositionSize,
 } from './forexMath';
@@ -60,7 +59,7 @@ export function computeCombinedSignalAlert(
     liveDataset && liveDataset.prices[pair]?.length && liveDataset.returns[pair]?.length,
   );
   const dataset = usingLivePrices ? liveDataset! : generateQuantDataset(180, seedOffset);
-  const eventsList = liveEvents && liveEvents.length > 0 ? liveEvents : ECONOMIC_EVENTS;
+  const eventsList = liveEvents ?? [];
   const spec = PAIR_SPECS[pair];
   const prices = dataset.prices[pair];
   const currentPrice = prices[prices.length - 1];

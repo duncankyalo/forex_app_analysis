@@ -25,6 +25,8 @@ interface VaultPayload {
   tree: string;
   setup: string;
   files: BlueprintFile[];
+  syncedAt?: string;
+  syncedFeatures?: string[];
 }
 
 export function DjangoBlueprintView() {
@@ -354,14 +356,27 @@ export function DjangoBlueprintView() {
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-stone-200 dark:border-white/10 pb-5">
         <div>
           <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-            Unlocked · Pure Django 5 Blueprint ({payload.files.length} files)
+            Unlocked · Auto-Synced Django 5 Blueprint ({payload.files.length} files
+            {payload.syncedAt ? ` · synced ${payload.syncedAt.slice(0, 16).replace('T', ' ')} UTC` : ''})
           </p>
           <h1 className="font-display text-3xl font-semibold tracking-tight text-stone-900 dark:text-stone-50 mt-1">
             Aitken Trade — Django Code
           </h1>
           <p className="text-sm text-stone-600 dark:text-stone-400 mt-1 max-w-2xl">
-            Complete standalone Django rebuild of the website — models, views, templates, live caching, security gate, 6 live themes, and owner footer. Zero React or Node required.
+            Generated automatically from the live app rules — all 9 pairs, 4 trading styles, 1–2% risk cap, live-only news calendar, traded pair persistence, and candle countdown timer.
           </p>
+          {payload.syncedFeatures && payload.syncedFeatures.length > 0 && (
+            <ul className="mt-2.5 flex flex-wrap gap-1.5 text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+              {payload.syncedFeatures.map((feat) => (
+                <li
+                  key={feat}
+                  className="px-2 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10"
+                >
+                  {feat}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">

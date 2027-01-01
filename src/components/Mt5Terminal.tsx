@@ -27,6 +27,7 @@ import {
 } from '../lib/liveMarket';
 import type { ScalpSignalResult } from '../lib/scalpEngine';
 import type { MultiPairDataset } from '../lib/quantEngine';
+import { LS_ACTIVE_PAIR_KEY } from '../lib/tradingStyles';
 import {
   type Mt5AccountState,
   type Mt5ChartStyle,
@@ -63,6 +64,7 @@ interface Mt5TerminalProps {
   modelSignal?: ScalpSignalResult | null;
   isLight: boolean;
   fullScreen: boolean;
+  fsWidgetsOpen?: boolean;
   tallMode: boolean;
   showEma: boolean;
   showBb: boolean;
@@ -158,6 +160,7 @@ export function Mt5Terminal({
   modelSignal,
   isLight,
   fullScreen,
+  fsWidgetsOpen = true,
   tallMode,
   showEma,
   showBb,
@@ -636,6 +639,12 @@ export function Mt5Terminal({
         tp = Number(rawTp.toFixed(spec.decimals));
       }
 
+      try {
+        localStorage.setItem(LS_ACTIVE_PAIR_KEY, signalPair);
+      } catch {
+        // ignore storage errors
+      }
+
       setAccount((prev) => ({
         ...prev,
         nextTicket: prev.nextTicket + 1,
@@ -868,6 +877,12 @@ export function Mt5Terminal({
         tpPips > 0
           ? Number((dir === 'BUY' ? triggerPrice + tpPips * spec.pipSize : triggerPrice - tpPips * spec.pipSize).toFixed(spec.decimals))
           : null;
+
+      try {
+        localStorage.setItem(LS_ACTIVE_PAIR_KEY, signalPair);
+      } catch {
+        // ignore storage errors
+      }
 
       setAccount((prev) => ({
         ...prev,
@@ -1750,7 +1765,8 @@ export function Mt5Terminal({
         fullScreen ? 'flex-1 min-h-0 flex flex-col rounded-none border-0' : ''
       }`}
     >
-      {/* MT5 Top Terminal Toolbar */}
+      {/* MT5 Top Terminal Toolbar (auto-hidden when full-screen widgets are collapsed) */}
+      {(!fullScreen || fsWidgetsOpen) && (
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-stone-200 dark:border-white/10 bg-stone-50 dark:bg-[#111715]">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
@@ -1858,8 +1874,8 @@ export function Mt5Terminal({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
-          <span className="text-stone-500 dark:text-stone-400 hidden sm:inline">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums">
+          <span className="text-stone-600 dark:text-stone-300 font-semibold hidden sm:inline">
             {signalPair} · {MT5_TF_LABEL[activeInterval]} · 1:{account.leverage}
           </span>
           <button
@@ -1873,6 +1889,30 @@ export function Mt5Terminal({
           >
             One-Click Trade
           </button>
+          {account.positions.length > 0 && (() => {
+            const uniquePairs = Array.from(new Set(account.positions.map((p) => p.pair)));
+            const pairsLabel =
+              uniquePairs.length === 1
+                ? uniquePairs[0]
+                : `${uniquePairs[0]} +${uniquePairs.length - 1}`;
+            return (
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-[10.5px] font-mono tabular-nums whitespace-nowrap">
+                <span className="font-bold text-stone-800 dark:text-stone-100">
+                  {account.positions.length} open ({pairsLabel})
+                </span>
+                <span className={accountStats.floatingUsd >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
+                  {fmtUsd(accountStats.floatingUsd, true)}
+                </span>
+                <button
+                  type="button"
+                  onClick={closeAllPositions}
+                  className="px-1.5 py-0.5 text-[10px] rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+                >
+                  Close All
+                </button>
+              </div>
+            );
+          })()}
           <button
             type="button"
             onClick={() => setResetOpen((v) => !v)}
@@ -1884,6 +1924,7 @@ export function Mt5Terminal({
           </button>
         </div>
       </div>
+      )}
 
       {/* Inline Reset Confirmation Strip */}
       {resetOpen && (
@@ -1998,7 +2039,7 @@ export function Mt5Terminal({
           />
 
           {/* Floating MT5 One-Click Trading Panel (Top-Left) */}
-          {showOneClick && (
+          {showOneClick && (!fullScreen || fsWidgetsOpen) && (
             <div className="absolute top-2 left-2 z-10 flex items-stretch rounded border border-stone-300/90 dark:border-white/20 bg-white/95 dark:bg-[#0f1513]/95 shadow-sm overflow-hidden font-mono tabular-nums backdrop-blur-sm">
               {/* SELL Button */}
               <button
@@ -2018,10 +2059,10 @@ export function Mt5Terminal({
                 </span>
               </button>
 
-              {/* Center Volume Stepper & Spread */}
-              <div className="flex flex-col items-center justify-between px-1.5 py-1 bg-stone-50 dark:bg-[#131a18] border-x border-stone-200 dark:border-white/10 min-w-[76px]">
-                <span className="text-[9px] text-stone-500 dark:text-stone-400">
-                  {activeQuotes.spreadPips.toFixed(1)}p
+              {/* Center Pair, Spread & Volume Stepper */}
+              <div className="flex flex-col items-center justify-between px-1.5 py-1 bg-stone-50 dark:bg-[#131a18] border-x border-stone-200 dark:border-white/10 min-w-[82px]">
+                <span className="text-[9px] font-bold text-stone-700 dark:text-stone-200 leading-none">
+                  {signalPair} · {activeQuotes.spreadPips.toFixed(1)}p
                 </span>
                 <div className="flex items-center gap-0.5">
                   <button
@@ -2123,27 +2164,66 @@ export function Mt5Terminal({
             </div>
           )}
 
-          {/* Compact Full Screen Floating P&L Strip */}
-          {fullScreen && account.positions.length > 0 && (
-            <div className="absolute top-2 right-20 z-10 flex items-center gap-2 px-2.5 py-1 rounded border border-stone-300 dark:border-white/20 bg-white/95 dark:bg-[#0f1513]/95 font-mono text-[11px] tabular-nums">
-              <span className="text-stone-500 dark:text-stone-400">{account.positions.length} open</span>
-              <span className={accountStats.floatingUsd >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
-                {fmtUsd(accountStats.floatingUsd, true)}
-              </span>
+          {/* Compact Zoom Cluster in Pure Full Screen Mode */}
+          {fullScreen && !fsWidgetsOpen && (
+            <div className="absolute bottom-3 left-3 z-10 flex items-center gap-0.5 rounded-md border border-stone-300/70 dark:border-white/15 bg-white/80 dark:bg-[#0b100e]/75 p-0.5 backdrop-blur-md">
               <button
                 type="button"
-                onClick={closeAllPositions}
-                className="px-1.5 py-0.5 text-[10px] rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+                onClick={() => {
+                  const cur = visibleCountRef.current;
+                  const step = cur <= 8 ? 1 : cur <= 16 ? 2 : cur <= 32 ? 4 : cur <= 64 ? 8 : 16;
+                  visibleCountRef.current = Math.max(3, cur - step);
+                  if (autoScrollRef.current || panBarsRef.current < 1) {
+                    panBarsRef.current = 0;
+                    autoScrollRef.current = true;
+                  }
+                  scheduleDraw();
+                }}
+                className="p-1.5 rounded text-stone-700 dark:text-stone-200 hover:bg-stone-200/70 dark:hover:bg-white/10"
+                title="Zoom In (down to 3 bars)"
+                aria-label="Zoom In"
               >
-                Close All
+                <ZoomIn className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const cur = visibleCountRef.current;
+                  const step = cur < 8 ? 1 : cur < 16 ? 2 : cur < 32 ? 4 : cur < 64 ? 8 : 16;
+                  visibleCountRef.current = Math.min(200, cur + step);
+                  scheduleDraw();
+                }}
+                className="p-1.5 rounded text-stone-700 dark:text-stone-200 hover:bg-stone-200/70 dark:hover:bg-white/10"
+                title="Zoom Out"
+                aria-label="Zoom Out"
+              >
+                <ZoomOut className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  panBarsRef.current = 0;
+                  autoScrollRef.current = true;
+                  setIsAutoScroll(true);
+                  scheduleDraw();
+                }}
+                className={`px-2 py-1 text-[10px] font-mono font-semibold rounded ${
+                  isAutoScroll
+                    ? 'bg-emerald-600/20 text-emerald-700 dark:text-emerald-300'
+                    : 'text-stone-600 dark:text-stone-300 hover:bg-stone-200/70 dark:hover:bg-white/10'
+                }`}
+                title="Scroll to latest candle"
+              >
+                Live
               </button>
             </div>
           )}
+
         </div>
       </div>
 
       {/* Creative Full Screen Entry Co-Pilot Dock (4 Interactive Tactical Tiles) */}
-      {fullScreen && shieldOverlay && (() => {
+      {fullScreen && fsWidgetsOpen && shieldOverlay && (() => {
         const holdPct = Math.min(
           100,
           Math.round((shieldOverlay.stabilitySeconds / Math.max(1, shieldOverlay.requiredStabilitySeconds)) * 100),

@@ -40,7 +40,6 @@ import type {
 } from '../types/trading';
 import {
   ALL_PAIRS,
-  ECONOMIC_EVENTS,
   FOREX_SESSIONS,
   PAIR_SPECS,
   formatMoney,
@@ -214,7 +213,7 @@ export function OverviewView({
 
   const upcomingNews = useMemo(() => {
     const enabledCodes = new Set(newsAlerts.filter((a) => a.enabled).map((a) => a.eventCode));
-    const list = liveEvents && liveEvents.length > 0 ? liveEvents : ECONOMIC_EVENTS;
+    const list = liveEvents ?? [];
     return list.slice(0, 4).map((ev) => ({
       ...ev,
       alertEnabled: enabledCodes.has(ev.eventCode),
@@ -707,27 +706,33 @@ export function OverviewView({
           </div>
 
           <div className="divide-y divide-stone-200 dark:divide-white/10 flex-1">
-            {upcomingNews.map((ev) => (
-              <div key={ev.eventCode} className="py-3 flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">
-                    {ev.eventTitle}
-                  </div>
-                  <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                    {ev.currency} · {ev.impact === 'HIGH' ? 'High impact' : 'Medium impact'} · Forecast{' '}
-                    <span className="font-mono tabular-nums">{ev.forecast}</span>
-                  </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <div className="text-xs font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400">
-                    in {formatCountdown(ev.offsetMinutesFromNow)}
-                  </div>
-                  <div className="text-[11px] text-stone-500 mt-0.5">
-                    {ev.alertEnabled ? 'Alert on' : 'Muted'}
-                  </div>
-                </div>
+            {upcomingNews.length === 0 ? (
+              <div className="py-5 text-xs text-stone-500 dark:text-stone-400">
+                No live high- or medium-impact news releases scheduled in the current feed. (Holiday or quiet session — confirm on Forex Factory if needed.)
               </div>
-            ))}
+            ) : (
+              upcomingNews.map((ev) => (
+                <div key={ev.eventCode} className="py-3 flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">
+                      {ev.eventTitle}
+                    </div>
+                    <div className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
+                      {ev.currency} · {ev.impact === 'HIGH' ? 'High impact' : 'Medium impact'} · Forecast{' '}
+                      <span className="font-mono tabular-nums">{ev.forecast}</span>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-xs font-mono font-medium tabular-nums text-amber-600 dark:text-amber-400">
+                      in {formatCountdown(ev.offsetMinutesFromNow)}
+                    </div>
+                    <div className="text-[11px] text-stone-500 mt-0.5">
+                      {ev.alertEnabled ? 'Alert on' : 'Muted'}
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
 
           <div className="mt-4 pt-4 border-t border-stone-200 dark:border-white/10 grid grid-cols-2 gap-3">

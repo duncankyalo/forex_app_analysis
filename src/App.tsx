@@ -32,8 +32,8 @@ import {
   INITIAL_STRATEGIES,
 } from './lib/seedData';
 import {
+  ALL_PAIRS,
   CURRENCY_LIST,
-  ECONOMIC_EVENTS,
   FOREX_SESSIONS,
   PAIR_SPECS,
   USD_EXCHANGE_RATES,
@@ -76,7 +76,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { WelcomeGate } from './components/WelcomeGate';
 import { AppFooter } from './components/AppFooter';
-import { TradeHelperChat } from './components/TradeHelperChat';
+import { TradeHelperChat, DuncanHeaderButton } from './components/TradeHelperChat';
 import { useAppAutoUpdate } from './hooks/useAppAutoUpdate';
 import {
   LS_SCENE_KEY,
@@ -87,6 +87,14 @@ import {
   type GeoCoords,
   type ThemeSceneId,
 } from './lib/themeScenes';
+import { MT5_PRACTICE_STORAGE_KEY } from './lib/mt5Practice';
+import {
+  LS_ACTIVE_PAIR_KEY,
+  getTradingStyleSpec,
+  loadSavedTradingStyle,
+  saveTradingStyle,
+  type TradingStyleId,
+} from './lib/tradingStyles';
 
 const ShareAppModal = lazy(() =>
   import('./components/ShareAppModal').then((m) => ({ default: m.ShareAppModal })),
@@ -196,8 +204,29 @@ function DuncansLedgerApp() {
   const [geoCoords, setGeoCoords] = useState<GeoCoords | null>(() => loadSavedGeo());
   const [sceneNowMs, setSceneNowMs] = useState<number>(() => Date.now());
   const [activeView, setActiveView] = useState<AppView>('overview');
+  const [chartFullScreen, setChartFullScreen] = useState(false);
+  const [duncanOpen, setDuncanOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [signalPair, setSignalPair] = useState<ForexPair>('EUR/USD');
+  const [tradingStyle, setTradingStyle] = useState<TradingStyleId>(() => loadSavedTradingStyle());
+  const [signalPair, setSignalPair] = useState<ForexPair>(() => {
+    try {
+      const mt5Raw = localStorage.getItem(MT5_PRACTICE_STORAGE_KEY);
+      if (mt5Raw) {
+        const parsed = JSON.parse(mt5Raw) as { positions?: Array<{ pair?: string }> };
+        const openPair = parsed.positions?.[0]?.pair;
+        if (openPair && (ALL_PAIRS as readonly string[]).includes(openPair)) {
+          return openPair as ForexPair;
+        }
+      }
+      const saved = localStorage.getItem(LS_ACTIVE_PAIR_KEY);
+      if (saved && (ALL_PAIRS as readonly string[]).includes(saved)) {
+        return saved as ForexPair;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'EUR/USD';
+  });
   const [notifStatus, setNotifStatus] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   );
@@ -353,6 +382,18 @@ function DuncansLedgerApp() {
       // ignore storage errors
     }
   }, [activeScene, scenePref]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_ACTIVE_PAIR_KEY, signalPair);
+    } catch {
+      // ignore storage errors
+    }
+  }, [signalPair]);
+
+  useEffect(() => {
+    saveTradingStyle(tradingStyle);
+  }, [tradingStyle]);
 
   // Persist local mode edits
   useEffect(() => {
@@ -985,20 +1026,22 @@ function DuncansLedgerApp() {
   const liveRates = liveMarket?.rates ?? {};
   const liveEvents = liveNews?.events ?? null;
 
+  const activeRiskPct = Math.min(2.0, getTradingStyleSpec(tradingStyle).defaultRiskPct);
+
   const signalAlert = useMemo(
     () =>
       computeCombinedSignalAlert(
         signalPair,
         defaultBalance,
         baseCurrency,
-        activeStrategy?.riskPercent ?? 1.0,
+        activeRiskPct,
         journalEntries,
         42,
         liveDataset,
         liveEvents,
         liveMarket?.updatedAt,
       ),
-    [signalPair, defaultBalance, baseCurrency, activeStrategy, journalEntries, liveDataset, liveEvents, liveMarket],
+    [signalPair, defaultBalance, baseCurrency, activeRiskPct, journalEntries, liveDataset, liveEvents, liveMarket],
   );
 
   const horizons = useMemo(
@@ -1006,9 +1049,9 @@ function DuncansLedgerApp() {
       computeHorizonTradeAllocations(
         signalAlert,
         defaultBalance,
-        activeStrategy?.riskPercent ?? 1.0,
+        activeRiskPct,
       ),
-    [signalAlert, defaultBalance, activeStrategy],
+    [signalAlert, defaultBalance, activeRiskPct],
   );
 
   useEffect(() => {
@@ -1245,9 +1288,12 @@ function DuncansLedgerApp() {
       eatTime,
       sessions: openSessions,
       dataSource: signalAlert.dataSource,
-      nextNews: (liveEvents && liveEvents.length > 0 ? liveEvents : ECONOMIC_EVENTS)
-        .slice(0, 2)
-        .map((e) => `${e.eventTitle} (${e.currency}) in ${Math.max(0, e.offsetMinutesFromNow)}m`),
+      nextNews:
+        liveEvents && liveEvents.length > 0
+          ? liveEvents
+              .slice(0, 2)
+              .map((e) => `${e.eventTitle} (${e.currency}) in ${Math.max(0, e.offsetMinutesFromNow)}m`)
+          : ['No live high-impact news scheduled in current feed'],
       journal: `${closed.length} trades, ${closed.length > 0 ? ((wins / closed.length) * 100).toFixed(0) : 0}% WR`,
       newsPaused: signalAlert.newsPaused,
     };
@@ -1371,7 +1417,7 @@ function DuncansLedgerApp() {
               }}
               title="Switch theme"
               aria-label="Cycle live theme"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-stone-200 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-white/10 transition-colors whitespace-nowrap shrink-0"
             >
               <span
                 className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -1380,12 +1426,17 @@ function DuncansLedgerApp() {
               <span className="hidden md:inline capitalize">{theme === 'paper' ? 'Ivory' : theme}</span>
             </button>
 
+            <DuncanHeaderButton
+              open={duncanOpen}
+              onClick={() => setDuncanOpen((v) => !v)}
+            />
+
             <button
               type="button"
               onClick={() => setShareOpen(true)}
               title="Share Coded Link & QR"
               aria-label="Share Aitken Trade"
-              className="inline-flex items-center justify-center p-2 rounded-md border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors shrink-0"
+              className="hidden sm:inline-flex items-center justify-center p-2 rounded-md border border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors shrink-0"
             >
               <Share2 className="w-4 h-4" />
             </button>
@@ -1564,6 +1615,9 @@ function DuncansLedgerApp() {
                 }}
                 isRefreshingLive={isRefreshingLive}
                 onNavigate={setActiveView}
+                onFullScreenChange={setChartFullScreen}
+                tradingStyle={tradingStyle}
+                onSelectTradingStyle={setTradingStyle}
               />
             )}
 
@@ -1606,6 +1660,7 @@ function DuncansLedgerApp() {
                 newsAlerts={newsAlerts}
                 onToggleAlert={handleToggleNewsAlert}
                 liveEvents={liveEvents}
+                newsIsLive={Boolean(liveNews?.isLive)}
                 newsUpdatedAt={liveNews?.updatedAt}
               />
             )}
@@ -1682,9 +1737,15 @@ function DuncansLedgerApp() {
           <ShareAppModal open={shareOpen} onClose={() => setShareOpen(false)} />
         </Suspense>
       )}
-      <MobileBottomNav activeView={activeView} onSelectView={setActiveView} />
+      {!chartFullScreen && (
+        <MobileBottomNav activeView={activeView} onSelectView={setActiveView} />
+      )}
       <OfflineIndicator />
-      <TradeHelperChat context={helperContext} />
+      <TradeHelperChat
+        context={helperContext}
+        open={duncanOpen && !chartFullScreen}
+        onClose={() => setDuncanOpen(false)}
+      />
 
       {justUpdated && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 text-xs font-semibold rounded-md bg-emerald-600 text-white shadow-lg">

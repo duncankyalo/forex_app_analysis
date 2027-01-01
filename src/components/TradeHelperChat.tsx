@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { X, Send, Loader2, RotateCcw, Zap } from 'lucide-react';
+import { X, Send, Loader2, RotateCcw } from 'lucide-react';
 
 interface ChatMessage {
   role: 'user' | 'assistant';
@@ -8,6 +8,13 @@ interface ChatMessage {
 
 interface TradeHelperChatProps {
   context: Record<string, unknown>;
+  open: boolean;
+  onClose: () => void;
+}
+
+interface DuncanHeaderButtonProps {
+  open: boolean;
+  onClick: () => void;
 }
 
 const DUNCAN_ICON_SRC = '/src/assets/images/duncan_helper_icon_1797754223532.jpg';
@@ -23,7 +30,7 @@ const QUICK_PROMPTS = [
 function DuncanAvatar({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
   const [imgFailed, setImgFailed] = useState(false);
   const dim =
-    size === 'sm' ? 'w-6 h-6 text-[10px]' : size === 'lg' ? 'w-10 h-10 text-sm' : 'w-8 h-8 text-xs';
+    size === 'sm' ? 'w-6 h-6 text-[10px]' : size === 'lg' ? 'w-10 h-10 text-sm' : 'w-7 h-7 text-xs';
 
   if (imgFailed) {
     return (
@@ -38,15 +45,39 @@ function DuncanAvatar({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
     <img
       src={DUNCAN_ICON_SRC}
       alt="Duncan"
+      referrerPolicy="no-referrer"
       draggable={false}
       onError={() => setImgFailed(true)}
-      className={`${dim} rounded-full object-cover shrink-0 ring-1 ring-amber-400/70 shadow-sm`}
+      className={`${dim} rounded-full object-cover shrink-0 ring-1 ring-amber-400/70`}
     />
   );
 }
 
-export function TradeHelperChat({ context }: TradeHelperChatProps) {
-  const [open, setOpen] = useState(false);
+/**
+ * Compact header trigger for Duncan so he never floats over charts,
+ * order tickets, tables, or footer links.
+ */
+export function DuncanHeaderButton({ open, onClick }: DuncanHeaderButtonProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={open ? 'Close Duncan helper' : 'Ask Duncan'}
+      aria-expanded={open}
+      title="Ask Duncan"
+      className={`inline-flex items-center gap-1.5 pl-1 pr-2.5 sm:pr-3 py-1 rounded-full border text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+        open
+          ? 'border-amber-500 bg-amber-500/20 text-stone-900 dark:text-amber-200'
+          : 'border-stone-200 dark:border-white/15 bg-white/80 dark:bg-black/30 text-stone-700 dark:text-stone-200 hover:border-amber-400/60 hover:bg-amber-500/10'
+      }`}
+    >
+      <DuncanAvatar size="sm" />
+      <span className="hidden sm:inline">Duncan</span>
+    </button>
+  );
+}
+
+export function TradeHelperChat({ context, open, onClose }: TradeHelperChatProps) {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -66,6 +97,15 @@ export function TradeHelperChat({ context }: TradeHelperChatProps) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [messages, open, loading]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   useEffect(() => {
     return () => {
@@ -198,142 +238,133 @@ export function TradeHelperChat({ context }: TradeHelperChatProps) {
     ]);
   };
 
+  if (!open) return null;
+
   return (
-    <>
-      {/* Floating Duncan Trigger */}
-      {!open && (
-        <button
-          onClick={() => setOpen(true)}
-          aria-label="Ask Duncan"
-          className="fixed bottom-20 lg:bottom-6 right-4 lg:right-6 z-40 group inline-flex items-center gap-2.5 pl-1.5 pr-4 py-1.5 rounded-full bg-[#0A1A14]/95 hover:bg-[#10261E] border border-amber-400/50 text-stone-100 shadow-xl shadow-black/40 backdrop-blur-md transition-transform active:scale-95"
-        >
-          <DuncanAvatar size="md" />
-          <span className="flex flex-col items-start leading-tight text-left">
-            <span className="text-xs font-semibold text-amber-300 group-hover:text-amber-200 inline-flex items-center gap-1">
-              Duncan
-              <Zap className="w-3 h-3 text-emerald-400" />
-            </span>
-            <span className="hidden sm:inline text-[10px] text-stone-300/80">
-              Fast live guide
-            </span>
-          </span>
-        </button>
-      )}
+    <div className="fixed inset-0 z-[70] flex justify-end" role="dialog" aria-modal="true" aria-label="Duncan helper">
+      {/* Subtle click-outside backdrop */}
+      <button
+        type="button"
+        aria-label="Close Duncan helper"
+        onClick={onClose}
+        className="absolute inset-0 bg-black/35 backdrop-blur-[1px] cursor-default"
+      />
 
-      {/* Drawer */}
-      {open && (
-        <div className="fixed inset-x-3 bottom-20 sm:left-auto sm:right-6 sm:bottom-6 z-50 sm:w-96 max-h-[75vh] sm:max-h-[580px] flex flex-col rounded-xl border border-amber-500/30 theme-surface shadow-2xl overflow-hidden backdrop-blur-xl">
-          <div className="px-4 py-3 border-b border-stone-200 dark:border-white/10 flex items-center justify-between gap-2 shrink-0 bg-stone-50/70 dark:bg-black/20">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <DuncanAvatar size="lg" />
-              <div className="min-w-0">
-                <div className="font-display text-sm font-semibold text-stone-900 dark:text-stone-50 truncate flex items-center gap-1.5">
-                  <span>Duncan</span>
-                  {lastLatencyMs !== null && (
-                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      {(lastLatencyMs / 1000).toFixed(1)}s
-                    </span>
-                  )}
-                </div>
-                <div className="text-[11px] text-stone-500 dark:text-stone-400 truncate">
-                  Aitken Trade · Streaming Live Guide
-                </div>
+      {/* Right-side slide-over drawer (full-height on desktop, clean sheet on phone) */}
+      <div className="relative z-10 w-full sm:w-[400px] h-[100dvh] flex flex-col border-l border-stone-200 dark:border-white/15 theme-surface shadow-2xl overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-stone-200 dark:border-white/10 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <DuncanAvatar size="lg" />
+            <div className="min-w-0">
+              <div className="font-display text-sm font-semibold text-stone-900 dark:text-stone-50 truncate flex items-center gap-1.5">
+                <span>Duncan</span>
+                {lastLatencyMs !== null && (
+                  <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    {(lastLatencyMs / 1000).toFixed(1)}s
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-stone-500 dark:text-stone-400 truncate">
+                Aitken Trade · Live Guide
               </div>
             </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                onClick={resetChat}
-                className="p-1.5 text-stone-400 hover:text-stone-900 dark:hover:text-stone-100"
-                aria-label="Reset chat"
-                title="Reset chat"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-              <button
-                onClick={() => setOpen(false)}
-                className="p-1.5 text-stone-400 hover:text-stone-900 dark:hover:text-stone-100"
-                aria-label="Close Duncan chat"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
           </div>
-
-          <div
-            ref={scrollRef}
-            className="flex-1 overflow-y-auto p-4 space-y-3 text-xs"
-          >
-            {messages.map((m, i) => (
-              <div
-                key={i}
-                className={`flex items-end gap-2 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-              >
-                {m.role === 'assistant' && <DuncanAvatar size="sm" />}
-                <div
-                  className={`max-w-[82%] rounded-lg px-3 py-2 leading-relaxed whitespace-pre-wrap ${
-                    m.role === 'user'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-stone-100 dark:bg-black/30 text-stone-800 dark:text-stone-200 border border-stone-200/70 dark:border-white/10'
-                  }`}
-                >
-                  {m.text || (
-                    <span className="inline-flex items-center gap-1.5 text-stone-400">
-                      <Loader2 className="w-3 h-3 animate-spin text-amber-500" />
-                      Streaming...
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
-
-            {errorMsg && (
-              <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-600 dark:text-rose-400">
-                {errorMsg}
-              </div>
-            )}
-          </div>
-
-          {/* Quick-response buttons */}
-          <div className="px-3 py-2 border-t border-stone-200 dark:border-white/10 flex gap-1.5 overflow-x-auto shrink-0">
-            {QUICK_PROMPTS.map((q) => (
-              <button
-                key={q}
-                disabled={loading}
-                onClick={() => void sendMessage(q)}
-                className="px-2.5 py-1.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 bg-amber-500/12 text-amber-800 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/20 disabled:opacity-50 transition-colors"
-              >
-                {q}
-              </button>
-            ))}
-          </div>
-
-          {/* Input */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void sendMessage();
-            }}
-            className="p-3 border-t border-stone-200 dark:border-white/10 flex items-center gap-2 shrink-0"
-          >
-            <input
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask Duncan about your trade setup..."
-              maxLength={1500}
-              className="flex-1 px-3 py-2 text-xs rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
-            />
+          <div className="flex items-center gap-1 shrink-0">
             <button
-              type="submit"
-              disabled={loading || !input.trim()}
-              aria-label="Send message to Duncan"
-              className="p-2 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-stone-950 transition-colors shrink-0"
+              type="button"
+              onClick={resetChat}
+              className="p-2 rounded-md text-stone-400 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100 dark:hover:bg-white/10 transition-colors"
+              aria-label="Reset chat"
+              title="Reset chat"
             >
-              <Send className="w-4 h-4" />
+              <RotateCcw className="w-4 h-4" />
             </button>
-          </form>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 rounded-md text-stone-400 hover:text-stone-900 dark:hover:text-stone-100 hover:bg-stone-100 dark:hover:bg-white/10 transition-colors"
+              aria-label="Close Duncan chat"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
-      )}
-    </>
+
+        <div
+          ref={scrollRef}
+          className="flex-1 overflow-y-auto p-4 space-y-3 text-xs"
+        >
+          {messages.map((m, i) => (
+            <div
+              key={i}
+              className={`flex items-end gap-2 ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
+            >
+              {m.role === 'assistant' && <DuncanAvatar size="sm" />}
+              <div
+                className={`max-w-[82%] rounded-lg px-3 py-2 leading-relaxed whitespace-pre-wrap ${
+                  m.role === 'user'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-stone-100 dark:bg-black/30 text-stone-800 dark:text-stone-200 border border-stone-200/70 dark:border-white/10'
+                }`}
+              >
+                {m.text || (
+                  <span className="inline-flex items-center gap-1.5 text-stone-400">
+                    <Loader2 className="w-3 h-3 animate-spin text-amber-500" />
+                    Thinking...
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {errorMsg && (
+            <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-600 dark:text-rose-400">
+              {errorMsg}
+            </div>
+          )}
+        </div>
+
+        {/* Quick-response prompts */}
+        <div className="px-3 py-2 border-t border-stone-200 dark:border-white/10 flex gap-1.5 overflow-x-auto shrink-0">
+          {QUICK_PROMPTS.map((q) => (
+            <button
+              key={q}
+              type="button"
+              disabled={loading}
+              onClick={() => void sendMessage(q)}
+              className="px-2.5 py-1.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 bg-amber-500/12 text-amber-800 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/20 disabled:opacity-50 transition-colors"
+            >
+              {q}
+            </button>
+          ))}
+        </div>
+
+        {/* Input */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void sendMessage();
+          }}
+          className="p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-stone-200 dark:border-white/10 flex items-center gap-2 shrink-0"
+        >
+          <input
+            type="text"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder="Ask Duncan about your trade setup..."
+            maxLength={1500}
+            className="flex-1 px-3 py-2.5 text-xs rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+          />
+          <button
+            type="submit"
+            disabled={loading || !input.trim()}
+            aria-label="Send message to Duncan"
+            className="p-2.5 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-stone-950 transition-colors shrink-0"
+          >
+            <Send className="w-4 h-4" />
+          </button>
+        </form>
+      </div>
+    </div>
   );
 }

@@ -7,12 +7,14 @@ interface CandleLifecycleTimerProps {
   interval: ScalpInterval;
   marketClosed?: boolean;
   compact?: boolean;
+  micro?: boolean;
 }
 
 export function CandleLifecycleTimer({
   interval,
   marketClosed = false,
   compact = false,
+  micro = false,
 }: CandleLifecycleTimerProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -64,6 +66,18 @@ export function CandleLifecycleTimer({
       : inCloseWindow
         ? 'bg-emerald-500'
         : 'bg-amber-500';
+
+  if (micro) {
+    return (
+      <span
+        className={`inline-flex items-center gap-1 px-1.5 py-1 rounded border text-[10.5px] font-mono font-bold tabular-nums whitespace-nowrap shrink-0 ${badgeClass}`}
+        title={`${interval.toUpperCase()} candle ${phaseLabel.toLowerCase()} · ${formatCountdown(secondsLeft)} left`}
+      >
+        <Timer className="w-3 h-3 shrink-0" />
+        <span>{marketClosed ? 'CLOSED' : formatCountdown(secondsLeft)}</span>
+      </span>
+    );
+  }
 
   if (compact) {
     return (

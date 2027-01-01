@@ -1,8 +1,77 @@
+import { ALL_PAIRS, CURRENCY_LIST, PAIR_SPECS } from '../src/lib/forexMath.ts';
+import { TRADING_STYLES } from '../src/lib/tradingStyles.ts';
+
 export interface DjangoBlueprintFile {
   path: string;
   language: string;
   summary: string;
   content: string;
+}
+
+export interface DjangoBlueprintBundle {
+  tree: string;
+  setup: string;
+  files: DjangoBlueprintFile[];
+  syncedAt: string;
+  syncedFeatures: string[];
+}
+
+function pyStr(value: string): string {
+  return JSON.stringify(value);
+}
+
+function buildPairSymbolsPy(): string {
+  const yahooByPair: Record<string, string> = {
+    'EUR/USD': 'EURUSD=X',
+    'GBP/USD': 'GBPUSD=X',
+    'USD/JPY': 'USDJPY=X',
+    'USD/CHF': 'USDCHF=X',
+    'AUD/USD': 'AUDUSD=X',
+    'USD/CAD': 'USDCAD=X',
+    'EUR/JPY': 'EURJPY=X',
+    'GBP/JPY': 'GBPJPY=X',
+    'XAU/USD': 'GC=F',
+  };
+  return ALL_PAIRS.map((pair) => {
+    const sym = yahooByPair[pair] ?? `${pair.replace('/', '')}=X`;
+    return `    ${pyStr(pair)}: ${pyStr(sym)},`;
+  }).join('\n');
+}
+
+function buildPairChoicesPy(): string {
+  return ALL_PAIRS.map((p) => `        (${pyStr(p)}, ${pyStr(p)}),`).join('\n');
+}
+
+function buildCurrencyChoicesPy(): string {
+  return CURRENCY_LIST.map((c) => `        (${pyStr(c)}, ${pyStr(c)}),`).join('\n');
+}
+
+function buildTradingStylesPyList(): string {
+  return TRADING_STYLES.map((s) => {
+    const safeRisk = Math.min(2.0, s.defaultRiskPct);
+    const alts = s.altIntervals.map((iv) => pyStr(iv)).join(', ');
+    return `    {
+        "id": ${pyStr(s.id)},
+        "label": ${pyStr(s.label)},
+        "short_label": ${pyStr(s.shortLabel)},
+        "holding_time": ${pyStr(s.holdingTime)},
+        "frequency": ${pyStr(s.frequency)},
+        "screen_time": ${pyStr(s.screenTime)},
+        "key_cost": ${pyStr(s.keyCost)},
+        "primary_interval": ${pyStr(s.primaryInterval)},
+        "chart_interval": ${pyStr(s.chartInterval)},
+        "alt_intervals": [${alts}],
+        "default_risk_pct": ${safeRisk.toFixed(1)},
+        "max_daily_loss_pct": ${s.maxDailyLossPct.toFixed(1)},
+    },`;
+  }).join('\n');
+}
+
+function buildPairSpecsPy(): string {
+  return ALL_PAIRS.map((pair) => {
+    const spec = PAIR_SPECS[pair];
+    return `    ${pyStr(pair)}: {"decimals": ${spec.decimals}, "pip_size": ${spec.pipSize}, "base": ${pyStr(spec.base)}, "quote": ${pyStr(spec.quote)}},`;
+  }).join('\n');
 }
 
 export const DJANGO_PROJECT_TREE = `aitken_trade_django/
@@ -20,13 +89,14 @@ export const DJANGO_PROJECT_TREE = `aitken_trade_django/
 │   ├── forms.py
 │   ├── middleware.py
 │   ├── models.py
-│   ├── services.py
+│   ├── trading_styles.py   # Auto-synced from app styles & 1-2% risk cap
+│   ├── services.py         # Auto-synced pairs, live-only news & candle timer
 │   ├── urls.py
-│   └── views.py
+│   └── views.py            # Pair persistence, style switching & close-all
 ├── templates/
 │   ├── base.html
 │   ├── welcome_gate.html
-│   ├── dashboard.html
+│   ├── dashboard.html      # Full Screen, style switcher, timer & inline close-all
 │   ├── funding.html
 │   ├── calculator.html
 │   ├── journal.html
@@ -37,24 +107,44 @@ export const DJANGO_PROJECT_TREE = `aitken_trade_django/
     └── css/
         └── theme.css`;
 
-export const DJANGO_BLUEPRINT_FILES: DjangoBlueprintFile[] = [
-  {
-    path: 'requirements.txt',
-    language: 'text',
-    summary: 'Pure Python & Django dependencies (with WhiteNoise + Gunicorn for 1,000+ concurrent visitors).',
-    content: `Django>=5.1,<6.0
+export const DJANGO_SETUP_INSTRUCTIONS = `1. Create a folder and copy each file into the exact structure shown above.
+2. Create & activate a virtual environment:
+   python -m venv .venv && source .venv/bin/activate
+3. Install dependencies:
+   pip install -r requirements.txt
+4. Copy .env.example to .env and set DJANGO_SECRET_KEY and DJANGO_ACCESS_CODE.
+5. Run migrations & create admin user:
+   python manage.py makemigrations core
+   python manage.py migrate
+   python manage.py createsuperuser
+6. Collect static assets and run with Gunicorn (multiple workers for high traffic):
+   python manage.py collectstatic --noinput
+   gunicorn aitken_trade.wsgi:application --workers 4 --threads 4 --bind 0.0.0.0:8000`;
+
+export function buildDjangoBlueprint(): DjangoBlueprintBundle {
+  const syncedAt = new Date().toISOString();
+  const styleChoicesPy = TRADING_STYLES.map(
+    (s) => `        (${pyStr(s.id)}, ${pyStr(s.label)}),`,
+  ).join('\n');
+
+  const files: DjangoBlueprintFile[] = [
+    {
+      path: 'requirements.txt',
+      language: 'text',
+      summary: 'Pure Python & Django dependencies (with WhiteNoise + Gunicorn for 1,000+ concurrent visitors).',
+      content: `Django>=5.1,<6.0
 gunicorn>=23.0,<24.0
 whitenoise>=6.8,<7.0
 python-dotenv>=1.0,<2.0
 requests>=2.32,<3.0
 Pillow>=11.0,<12.0
 `,
-  },
-  {
-    path: '.env.example',
-    language: 'bash',
-    summary: 'Environment variables template (never commit real secrets).',
-    content: `DJANGO_SECRET_KEY="replace-with-long-random-secret"
+    },
+    {
+      path: '.env.example',
+      language: 'bash',
+      summary: 'Environment variables template (never commit real secrets).',
+      content: `DJANGO_SECRET_KEY="replace-with-long-random-secret"
 DJANGO_DEBUG="false"
 DJANGO_ALLOWED_HOSTS="127.0.0.1,localhost,your-domain.com"
 DJANGO_ACCESS_CODE="set-your-private-site-code"
@@ -74,12 +164,12 @@ MPESA_CALLBACK_URL=""
 AFRICASTALKING_USERNAME=""
 AFRICASTALKING_API_KEY=""
 `,
-  },
-  {
-    path: 'manage.py',
-    language: 'python',
-    summary: 'Standard Django CLI entry point.',
-    content: `#!/usr/bin/env python
+    },
+    {
+      path: 'manage.py',
+      language: 'python',
+      summary: 'Standard Django CLI entry point.',
+      content: `#!/usr/bin/env python
 import os
 import sys
 
@@ -93,42 +183,39 @@ def main():
 if __name__ == "__main__":
     main()
 `,
-  },
-  {
-    path: 'aitken_trade/__init__.py',
-    language: 'python',
-    summary: 'Project package marker.',
-    content: `# Aitken Trade — Pure Django 5 Web Application
+    },
+    {
+      path: 'aitken_trade/__init__.py',
+      language: 'python',
+      summary: 'Project package marker.',
+      content: `# Aitken Trade Django project package (auto-synced ${syncedAt.slice(0, 10)})
 `,
-  },
-  {
-    path: 'aitken_trade/settings.py',
-    language: 'python',
-    summary: 'Production-ready Django settings with caching, security headers, WhiteNoise static compression, and env-based secrets.',
-    content: `import os
-import secrets
+    },
+    {
+      path: 'aitken_trade/settings.py',
+      language: 'python',
+      summary: 'Production-ready Django 5 settings with WhiteNoise, caching, secure sessions, and owner profile.',
+      content: `import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+load_dotenv()
+
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "dev-only-change-in-production")
+DEBUG = os.getenv("DJANGO_DEBUG", "false").lower() == "true"
+ALLOWED_HOSTS = [h.strip() for h in os.getenv("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if h.strip()]
 
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or secrets.token_urlsafe(50)
-DEBUG = os.environ.get("DJANGO_DEBUG", "false").lower() == "true"
-ALLOWED_HOSTS = [
-    h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if h.strip()
-]
-
-# Private site access code (configured strictly in environment / Secrets)
-SITE_ACCESS_CODE = os.environ.get("DJANGO_ACCESS_CODE", "")
+SITE_ACCESS_CODE = os.getenv("DJANGO_ACCESS_CODE", "")
+MAX_RISK_PCT = 2.0  # Strict 1-2% capital protection rule
 
 OWNER_PROFILE = {
-    "full_name": os.environ.get("OWNER_FULL_NAME", "Duncan Kivindyo"),
-    "role_title": "Forex Trader & Quant Researcher",
-    "phone": os.environ.get("OWNER_PHONE", "+254795076078"),
-    "email": os.environ.get("OWNER_EMAIL", "DuncanKivindyo@gmail.com"),
-    "location": os.environ.get("OWNER_LOCATION", "Nairobi, Kenya"),
-    "trading_hours": os.environ.get("OWNER_HOURS", "Mon–Fri · London & NY (EAT)"),
+    "full_name": os.getenv("OWNER_FULL_NAME", "Duncan Kivindyo"),
+    "role_title": "Founder & Independent Quant Trader",
+    "phone": os.getenv("OWNER_PHONE", "+254795076078"),
+    "email": os.getenv("OWNER_EMAIL", "DuncanKivindyo@gmail.com"),
+    "location": os.getenv("OWNER_LOCATION", "Nairobi, Kenya"),
+    "trading_hours": os.getenv("OWNER_HOURS", "Mon–Fri · London & NY (EAT)"),
 }
 
 INSTALLED_APPS = [
@@ -174,22 +261,17 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "aitken_trade.wsgi.application"
 
-# Swap for PostgreSQL in high-traffic deployments (1,000+ concurrent users)
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",
-        "OPTIONS": {"timeout": 20},
     }
 }
 
-# Shared server cache (use RedisCache in multi-worker production)
 CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
         "LOCATION": "aitken-trade-cache",
-        "TIMEOUT": 60,
-        "OPTIONS": {"MAX_ENTRIES": 5000},
     }
 }
 
@@ -198,32 +280,27 @@ TIME_ZONE = "Africa/Nairobi"
 USE_I18N = True
 USE_TZ = True
 
-STATIC_URL = "/static/"
+STATIC_URL = "static/"
 STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = BASE_DIR / "staticfiles"
 STORAGES = {
     "staticfiles": {
         "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
-    },
+    }
 }
 
-DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
-
-# Session & Cookie Hardening
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
-CSRF_COOKIE_HTTPONLY = True
-SECURE_BROWSER_XSS_FILTER = True
-SECURE_CONTENT_TYPE_NOSNIFF = True
-X_FRAME_OPTIONS = "DENY"
-SESSION_COOKIE_AGE = 60 * 60 * 12  # 12 hours
+SESSION_SAVE_EVERY_REQUEST = True
+CSRF_COOKIE_SAMESITE = "Lax"
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 `,
-  },
-  {
-    path: 'aitken_trade/urls.py',
-    language: 'python',
-    summary: 'Root URL routing linking admin and core app routes.',
-    content: `from django.contrib import admin
+    },
+    {
+      path: 'aitken_trade/urls.py',
+      language: 'python',
+      summary: 'Root URL router.',
+      content: `from django.contrib import admin
 from django.urls import include, path
 
 urlpatterns = [
@@ -231,30 +308,94 @@ urlpatterns = [
     path("", include("core.urls")),
 ]
 `,
-  },
-  {
-    path: 'aitken_trade/wsgi.py',
-    language: 'python',
-    summary: 'WSGI entry point for Gunicorn.',
-    content: `import os
+    },
+    {
+      path: 'aitken_trade/wsgi.py',
+      language: 'python',
+      summary: 'WSGI production entry point for Gunicorn.',
+      content: `import os
 from django.core.wsgi import get_wsgi_application
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "aitken_trade.settings")
 application = get_wsgi_application()
 `,
-  },
-  {
-    path: 'core/__init__.py',
-    language: 'python',
-    summary: 'Core app package marker.',
-    content: `# Core trading desk app for Aitken Trade
+    },
+    {
+      path: 'core/__init__.py',
+      language: 'python',
+      summary: 'Core app marker.',
+      content: `# Core trading desk app for Aitken Trade
 `,
-  },
-  {
-    path: 'core/models.py',
-    language: 'python',
-    summary: 'Database models for workspace settings, trading journal, paper trades, and simulated funding ledger.',
-    content: `from django.db import models
+    },
+    {
+      path: 'core/trading_styles.py',
+      language: 'python',
+      summary: `Auto-synced directly from app config (${TRADING_STYLES.length} trading styles, intervals, costs & 1–2% risk cap).`,
+      content: `# AUTO-GENERATED FROM Aitken Trade live app configuration (${syncedAt})
+# Syncs Scalping, Day Trading, Swing Trading, and Position Trading rules with 1-2% max risk.
+
+MAX_ALLOWED_RISK_PCT = 2.0
+
+TRADING_STYLES = [
+${buildTradingStylesPyList()}
+]
+
+STYLE_BY_ID = {s["id"]: s for s in TRADING_STYLES}
+
+
+def get_trading_style(style_id: str | None) -> dict:
+    return STYLE_BY_ID.get(style_id or "day", STYLE_BY_ID["day"])
+
+
+def get_effective_risk_pct(style_id: str | None) -> float:
+    spec = get_trading_style(style_id)
+    return min(MAX_ALLOWED_RISK_PCT, float(spec["default_risk_pct"]))
+
+
+def evaluate_style_statuses(
+    timeframe_actions: dict[str, str],
+    market_closed: bool = False,
+    news_paused: bool = False,
+    session_quality: str = "NORMAL",
+    vol_verdict: str = "OK",
+) -> dict[str, dict]:
+    """Return GO / WAIT / AVOID readiness + reason for all 4 trader styles."""
+    statuses: dict[str, dict] = {}
+    for spec in TRADING_STYLES:
+        sid = spec["id"]
+        primary_iv = spec["primary_interval"]
+        action = timeframe_actions.get(primary_iv) or "WAIT"
+        is_short = sid in ("scalping", "day")
+
+        if market_closed:
+            statuses[sid] = {"readiness": "AVOID", "reason": "Market closed", "signal_action": action}
+        elif is_short and news_paused:
+            statuses[sid] = {"readiness": "AVOID", "reason": "High-impact news pause", "signal_action": action}
+        elif is_short and vol_verdict == "AVOID":
+            statuses[sid] = {"readiness": "AVOID", "reason": "Spread / whipsaw risk", "signal_action": action}
+        elif sid == "scalping" and session_quality in ("TRAP", "OFF"):
+            statuses[sid] = {"readiness": "AVOID", "reason": "Low liquidity / spread trap", "signal_action": action}
+        elif sid == "day" and session_quality == "TRAP":
+            statuses[sid] = {"readiness": "WAIT", "reason": "Off-peak noisy session", "signal_action": action}
+        elif action == "WAIT":
+            statuses[sid] = {"readiness": "WAIT", "reason": f"{primary_iv.upper()} models neutral", "signal_action": "WAIT"}
+        elif sid == "scalping" and timeframe_actions.get("1h") in ("BUY", "SELL") and timeframe_actions.get("1h") != action:
+            statuses[sid] = {"readiness": "AVOID", "reason": f"Against 1H {timeframe_actions['1h']} trend", "signal_action": action}
+        elif sid == "day" and timeframe_actions.get("4h") in ("BUY", "SELL") and timeframe_actions.get("4h") != action:
+            statuses[sid] = {"readiness": "WAIT", "reason": f"Against 4H {timeframe_actions['4h']} bias", "signal_action": action}
+        elif sid == "swing" and timeframe_actions.get("1d") in ("BUY", "SELL") and timeframe_actions.get("1d") != action:
+            statuses[sid] = {"readiness": "WAIT", "reason": f"4H {action} vs 1D {timeframe_actions['1d']}", "signal_action": action}
+        else:
+            note = "spread OK" if sid == "scalping" else ("aligned" if sid == "day" else ("check swap" if sid == "swing" else "macro hold"))
+            statuses[sid] = {"readiness": "GO", "reason": f"{primary_iv.upper()} {action} · {note}", "signal_action": action}
+    return statuses
+`,
+    },
+    {
+      path: 'core/models.py',
+      language: 'python',
+      summary: 'Database models for workspace preferences (with trading style, active pair & auto day/evening scene), journal, and funding ledger.',
+      content: `from django.db import models
 
 
 class WorkspacePreference(models.Model):
@@ -266,16 +407,31 @@ class WorkspacePreference(models.Model):
         ("sunset", "Savanna Dusk"),
         ("paper", "Warm Ivory"),
     ]
+    SCENE_CHOICES = [
+        ("auto", "Auto (Sunrise/Sunset)"),
+        ("nairobi", "Nairobi Skyline"),
+        ("morning", "Morning Desk"),
+        ("london", "Golden Hour"),
+        ("evening", "Evening Study"),
+    ]
+    STYLE_CHOICES = [
+${styleChoicesPy}
+    ]
     CURRENCY_CHOICES = [
-        ("USD", "USD"), ("EUR", "EUR"), ("GBP", "GBP"), ("JPY", "JPY"),
-        ("AUD", "AUD"), ("CAD", "CAD"), ("CHF", "CHF"), ("KES", "KES"),
+${buildCurrencyChoicesPy()}
+    ]
+    PAIR_CHOICES = [
+${buildPairChoicesPy()}
     ]
 
     theme = models.CharField(max_length=16, choices=THEME_CHOICES, default="emerald")
+    scene_mode = models.CharField(max_length=16, choices=SCENE_CHOICES, default="auto")
+    trading_style = models.CharField(max_length=16, choices=STYLE_CHOICES, default="day")
+    active_pair = models.CharField(max_length=10, choices=PAIR_CHOICES, default="EUR/USD")
     ambient_motion = models.BooleanField(default=True)
     base_currency = models.CharField(max_length=3, choices=CURRENCY_CHOICES, default="USD")
     default_balance = models.DecimalField(max_digits=14, decimal_places=2, default=10000.00)
-    risk_percent = models.DecimalField(max_digits=5, decimal_places=2, default=1.00)
+    risk_percent = models.DecimalField(max_digits=4, decimal_places=2, default=1.00)
     alert_phone = models.CharField(max_length=24, blank=True, default="")
     owner_name = models.CharField(max_length=100, default="Duncan Kivindyo")
     owner_phone = models.CharField(max_length=32, default="+254795076078")
@@ -283,8 +439,14 @@ class WorkspacePreference(models.Model):
     owner_location = models.CharField(max_length=120, default="Nairobi, Kenya")
     updated_at = models.DateTimeField(auto_now=True)
 
+    def save(self, *args, **kwargs):
+        # Strictly enforce 1-2% risk rule cap
+        if self.risk_percent is not None and float(self.risk_percent) > 2.0:
+            self.risk_percent = 2.00
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        return f"Aitken Trade Preferences ({self.base_currency}, {self.theme})"
+        return f"Aitken Trade ({self.active_pair}, {self.trading_style}, {self.base_currency})"
 
 
 class JournalEntry(models.Model):
@@ -293,8 +455,9 @@ class JournalEntry(models.Model):
 
     pair = models.CharField(max_length=10, default="EUR/USD")
     direction = models.CharField(max_length=4, choices=DIRECTION_CHOICES)
-    broker = models.CharField(max_length=32, default="Pepperstone (CMA #128)")
-    horizon = models.CharField(max_length=24, default="Hours (H1/H4)")
+    broker = models.CharField(max_length=48, default="Licensed Forex Broker")
+    trading_style = models.CharField(max_length=16, default="day")
+    horizon = models.CharField(max_length=24, default="Minutes to hours")
     lots = models.DecimalField(max_digits=8, decimal_places=2, default=0.10)
     entry_price = models.DecimalField(max_digits=12, decimal_places=5)
     stop_loss = models.DecimalField(max_digits=12, decimal_places=5)
@@ -336,12 +499,12 @@ class FundingLog(models.Model):
     def __str__(self):
         return f"{self.action} {self.input_amount} {self.input_currency} via {self.method}"
 `,
-  },
-  {
-    path: 'core/admin.py',
-    language: 'python',
-    summary: 'Registers workspace preferences, journal entries, and funding logs in Django Admin.',
-    content: `from django.contrib import admin
+    },
+    {
+      path: 'core/admin.py',
+      language: 'python',
+      summary: 'Registers workspace preferences, journal entries, and funding logs in Django Admin.',
+      content: `from django.contrib import admin
 from .models import FundingLog, JournalEntry, WorkspacePreference
 
 admin.site.register(WorkspacePreference)
@@ -349,8 +512,8 @@ admin.site.register(WorkspacePreference)
 
 @admin.register(JournalEntry)
 class JournalEntryAdmin(admin.ModelAdmin):
-    list_display = ("pair", "direction", "lots", "broker", "horizon", "outcome", "pnl", "created_at")
-    list_filter = ("outcome", "direction", "broker")
+    list_display = ("pair", "direction", "lots", "trading_style", "broker", "outcome", "pnl", "created_at")
+    list_filter = ("outcome", "direction", "trading_style")
     search_fields = ("pair", "notes")
 
 
@@ -359,12 +522,12 @@ class FundingLogAdmin(admin.ModelAdmin):
     list_display = ("action", "method", "input_amount", "input_currency", "credited_amount", "created_at")
     list_filter = ("action", "method")
 `,
-  },
-  {
-    path: 'core/forms.py',
-    language: 'python',
-    summary: 'Validated Django forms for the access gate, journal entries, funding log, position calculator, and settings.',
-    content: `from django import forms
+    },
+    {
+      path: 'core/forms.py',
+      language: 'python',
+      summary: 'Validated forms synced with all 9 pairs, trading styles, active pair persistence, and strict 2% risk cap.',
+      content: `from django import forms
 from .models import FundingLog, JournalEntry, WorkspacePreference
 
 
@@ -377,7 +540,7 @@ class JournalEntryForm(forms.ModelForm):
     class Meta:
         model = JournalEntry
         fields = [
-            "pair", "direction", "broker", "horizon", "lots",
+            "pair", "direction", "broker", "trading_style", "horizon", "lots",
             "entry_price", "stop_loss", "take_profit", "pnl", "outcome", "notes",
         ]
 
@@ -392,7 +555,8 @@ class SettingsForm(forms.ModelForm):
     class Meta:
         model = WorkspacePreference
         fields = [
-            "theme", "ambient_motion", "base_currency", "default_balance",
+            "theme", "scene_mode", "trading_style", "active_pair",
+            "ambient_motion", "base_currency", "default_balance",
             "risk_percent", "alert_phone", "owner_name", "owner_phone",
             "owner_email", "owner_location",
         ]
@@ -400,19 +564,18 @@ class SettingsForm(forms.ModelForm):
 
 class PositionCalcForm(forms.Form):
     pair = forms.ChoiceField(choices=[
-        ("EUR/USD", "EUR/USD"), ("GBP/USD", "GBP/USD"), ("USD/JPY", "USD/JPY"),
-        ("XAU/USD", "XAU/USD"), ("AUD/USD", "AUD/USD"), ("USD/CAD", "USD/CAD"),
+${buildPairChoicesPy()}
     ])
     balance = forms.FloatField(min_value=10, initial=10000)
-    risk_percent = forms.FloatField(min_value=0.1, max_value=10, initial=1.0)
+    risk_percent = forms.FloatField(min_value=0.1, max_value=2.0, initial=1.0)
     stop_loss_pips = forms.FloatField(min_value=1, max_value=1000, initial=20)
 `,
-  },
-  {
-    path: 'core/middleware.py',
-    language: 'python',
-    summary: 'Server-side access gate middleware ensuring every page requires human check + access code.',
-    content: `from django.shortcuts import redirect
+    },
+    {
+      path: 'core/middleware.py',
+      language: 'python',
+      summary: 'Server-side access gate middleware ensuring every page requires human check + access code.',
+      content: `from django.shortcuts import redirect
 from django.urls import reverse
 
 OPEN_PATHS = {"/gate/", "/health/", "/static/", "/admin/"}
@@ -430,29 +593,44 @@ class SiteAccessGateMiddleware:
             return redirect(reverse("welcome_gate"))
         return self.get_response(request)
 `,
-  },
-  {
-    path: 'core/services.py',
-    language: 'python',
-    summary: 'Live market cache (Yahoo Finance + ExchangeRate-API), Forex Factory 429-safe news calendar, SVG captcha, and 6-model signal engine.',
-    content: `import hmac
-import hashlib
+    },
+    {
+      path: 'core/services.py',
+      language: 'python',
+      summary: 'Auto-synced 9-pair feed, live-only Forex Factory news calendar (zero fake CPI fallback), candle timer, and style-aware signal engine.',
+      content: `import hashlib
+import hmac
 import math
 import random
 import time
 import requests
+from datetime import datetime, timezone
 from django.core.cache import cache
+from .trading_styles import (
+    MAX_ALLOWED_RISK_PCT,
+    evaluate_style_statuses,
+    get_effective_risk_pct,
+    get_trading_style,
+)
 
+# AUTO-SYNCED from src/lib/forexMath.ts (${ALL_PAIRS.length} pairs)
 PAIR_SYMBOLS = {
-    "EUR/USD": "EURUSD=X",
-    "GBP/USD": "GBPUSD=X",
-    "USD/JPY": "USDJPY=X",
-    "USD/CHF": "USDCHF=X",
-    "AUD/USD": "AUDUSD=X",
-    "USD/CAD": "USDCAD=X",
-    "EUR/JPY": "EURJPY=X",
-    "GBP/JPY": "GBPJPY=X",
-    "XAU/USD": "GC=F",
+${buildPairSymbolsPy()}
+}
+
+PAIR_SPECS = {
+${buildPairSpecsPy()}
+}
+
+INTERVAL_SECONDS = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+    "1wk": 604800,
+    "1mo": 2592000,
 }
 
 FALLBACK_RATES = {"USD": 1.0, "EUR": 0.92, "GBP": 0.79, "JPY": 152.0, "AUD": 1.53, "CAD": 1.38, "CHF": 0.88, "KES": 130.0}
@@ -486,6 +664,20 @@ def verify_secret_constant_time(submitted: str, expected: str) -> bool:
     return hmac.compare_digest(a, b)
 
 
+def compute_candle_timer(interval: str) -> dict:
+    """Return live bar-formation countdown clock for Full Screen display."""
+    duration = INTERVAL_SECONDS.get(interval, 900)
+    now_ts = int(time.time())
+    elapsed = now_ts % duration
+    remaining = duration - elapsed
+    mins, secs = divmod(remaining, 60)
+    hours, mins = divmod(mins, 60)
+    pct = round((elapsed / duration) * 100.0, 1)
+    phase = "CLOSING" if remaining <= max(10, int(duration * 0.15)) else ("FORMING" if pct < 65 else "DIMINISHING")
+    label = f"{hours:02d}:{mins:02d}:{secs:02d}" if hours else f"{mins:02d}:{secs:02d}"
+    return {"interval": interval, "remaining_seconds": remaining, "label": label, "phase": phase, "progress_pct": pct}
+
+
 def fetch_live_rates() -> dict:
     cached = cache.get("aitken_rates")
     if cached:
@@ -501,15 +693,17 @@ def fetch_live_rates() -> dict:
         return FALLBACK_RATES
 
 
-def fetch_pair_closes(pair: str) -> list[float]:
-    key = f"aitken_bars_{pair.replace('/', '_')}"
+def fetch_pair_closes(pair: str, interval: str = "1h") -> list[float]:
+    key = f"aitken_bars_{pair.replace('/', '_')}_{interval}"
     cached = cache.get(key)
     if cached:
         return cached
     symbol = PAIR_SYMBOLS.get(pair, "EURUSD=X")
+    range_map = {"5m": "5d", "15m": "5d", "1h": "1mo", "4h": "3mo", "1d": "1y", "1wk": "2y", "1mo": "5y"}
+    rng = range_map.get(interval, "1mo")
     try:
         resp = requests.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1h&range=1mo",
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval={interval}&range={rng}",
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=6,
         )
@@ -527,37 +721,51 @@ def fetch_pair_closes(pair: str) -> list[float]:
     return []
 
 
-def fetch_news_calendar() -> tuple[list[dict], bool]:
+def fetch_news_calendar() -> tuple[list[dict], bool, bool]:
+    """
+    Live-only Forex Factory weekly calendar.
+    Returns (events, is_live, rate_limited).
+    Never injects placeholder/sample events (e.g. fake CPI on holidays).
+    """
     cached = cache.get("aitken_news")
     if cached is not None:
         return cached
     if cache.get("aitken_news_cooldown"):
-        return ([], True)
+        return ([], False, True)
     try:
         resp = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=6)
         if resp.status_code == 429:
-            cache.set("aitken_news_cooldown", True, timeout=900)  # 15m backoff
-            return ([], True)
+            cache.set("aitken_news_cooldown", True, timeout=900)
+            return ([], False, True)
         resp.raise_for_status()
-        items = [e for e in resp.json() if str(e.get("impact", "")).upper() in {"HIGH", "MEDIUM"}][:12]
-        result = (items, False)
-        cache.set("aitken_news", result, timeout=1800)  # 30m cache
+        now = datetime.now(timezone.utc)
+        items = []
+        for ev in resp.json():
+            if str(ev.get("impact", "")).upper() not in {"HIGH", "MEDIUM"}:
+                continue
+            raw_date = ev.get("date")
+            if not raw_date:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(raw_date).replace("Z", "+00:00"))
+                diff_min = int((dt - now).total_seconds() // 60)
+            except Exception:
+                continue
+            if diff_min < -60:
+                continue
+            items.append({**ev, "minutes_until": diff_min})
+        items.sort(key=lambda e: e["minutes_until"])
+        result = (items[:20], True, False)
+        cache.set("aitken_news", result, timeout=1800)
         return result
     except Exception:
         cache.set("aitken_news_cooldown", True, timeout=180)
-        return ([], True)
+        return ([], False, True)
 
 
-def compute_signal_snapshot(pair: str, balance: float, risk_pct: float) -> dict:
-    closes = fetch_pair_closes(pair)
-    if len(closes) < 30:
-        return {
-            "pair": pair, "action": "WAIT", "price": 0.0,
-            "buy_votes": 0, "sell_votes": 0, "lots": 0.01,
-            "risk_amount": round(balance * (risk_pct / 100.0), 2),
-            "note": "Market feed temporarily unavailable. Confirm live price in Pepperstone/Exness.",
-            "series": [],
-        }
+def _score_closes(closes: list[float]) -> tuple[str, int, int]:
+    if len(closes) < 25:
+        return ("WAIT", 0, 0)
 
     def ema(values: list[float], period: int) -> float:
         k = 2 / (period + 1)
@@ -582,31 +790,83 @@ def compute_signal_snapshot(pair: str, balance: float, risk_pct: float) -> dict:
         "BUY" if last > mean_20 else "SELL",
         "BUY" if closes[-1] > closes[-3] else "SELL",
     ]
-    buy_votes = votes.count("BUY")
-    sell_votes = votes.count("SELL")
-    action = "BUY" if buy_votes >= 4 else ("SELL" if sell_votes >= 4 else "WAIT")
-    risk_amount = round(balance * (risk_pct / 100.0), 2)
-    pip_value = 10.0 if "JPY" not in pair else 9.0
+    b = votes.count("BUY")
+    s = votes.count("SELL")
+    action = "BUY" if b >= 4 else ("SELL" if s >= 4 else "WAIT")
+    return (action, b, s)
+
+
+def compute_signal_snapshot(
+    pair: str,
+    balance: float,
+    trading_style: str = "day",
+    news_events: list[dict] | None = None,
+) -> dict:
+    style = get_trading_style(trading_style)
+    effective_risk_pct = min(MAX_ALLOWED_RISK_PCT, get_effective_risk_pct(trading_style))
+    interval = style["primary_interval"]
+
+    # Check live-only high-impact news affecting this pair within 120m
+    spec = PAIR_SPECS.get(pair, {"decimals": 5, "base": "EUR", "quote": "USD"})
+    news_paused = False
+    for ev in (news_events or []):
+        if str(ev.get("impact", "")).upper() != "HIGH":
+            continue
+        mins = ev.get("minutes_until", 9999)
+        if -30 <= mins <= 120 and ev.get("country") in (spec["base"], spec["quote"]):
+            news_paused = True
+            break
+
+    timeframe_actions: dict[str, str] = {}
+    closes_primary = fetch_pair_closes(pair, interval)
+    action, buy_votes, sell_votes = _score_closes(closes_primary)
+    timeframe_actions[interval] = action
+
+    # Evaluate higher-timeframe filters for alignment checks
+    for iv in ("1h", "4h", "1d", "1wk"):
+        if iv not in timeframe_actions:
+            iv_closes = fetch_pair_closes(pair, iv)
+            iv_action, _, _ = _score_closes(iv_closes)
+            timeframe_actions[iv] = iv_action
+
+    style_statuses = evaluate_style_statuses(
+        timeframe_actions=timeframe_actions,
+        market_closed=len(closes_primary) == 0,
+        news_paused=news_paused,
+    )
+
+    risk_amount = round(balance * (effective_risk_pct / 100.0), 2)
+    pip_value = 9.0 if "JPY" in pair else 10.0
     lots = max(0.01, round(risk_amount / (20.0 * pip_value), 2))
+    price = round(closes_primary[-1], spec["decimals"]) if closes_primary else 0.0
+
     return {
         "pair": pair,
-        "action": action,
-        "price": round(last, 2 if pair == "XAU/USD" else (3 if "JPY" in pair else 5)),
+        "trading_style": style["id"],
+        "style_label": style["label"],
+        "interval": interval,
+        "action": "WAIT" if news_paused else action,
+        "htf_1h_action": timeframe_actions.get("1h", "WAIT"),
+        "price": price,
         "buy_votes": buy_votes,
         "sell_votes": sell_votes,
         "lots": lots,
+        "risk_pct": effective_risk_pct,
         "risk_amount": risk_amount,
-        "note": "Manual broker confirmation required (Pepperstone #128 / Exness #162).",
-        "series": [round(x, 5) for x in closes[-40:]],
+        "news_paused": news_paused,
+        "style_statuses": style_statuses,
+        "candle_timer": compute_candle_timer(interval),
+        "note": "Manual broker confirmation required before placing live orders.",
+        "series": [round(x, spec["decimals"]) for x in closes_primary[-40:]],
         "timestamp": int(time.time()),
     }
 `,
-  },
-  {
-    path: 'core/urls.py',
-    language: 'python',
-    summary: 'All URL routes for Aitken Trade.',
-    content: `from django.urls import path
+    },
+    {
+      path: 'core/urls.py',
+      language: 'python',
+      summary: 'URL routes including style switch, pair persistence, close-all trades, and candle timer API.',
+      content: `from django.urls import path
 from . import views
 
 urlpatterns = [
@@ -614,6 +874,10 @@ urlpatterns = [
     path("gate/", views.welcome_gate_view, name="welcome_gate"),
     path("lock/", views.lock_session_view, name="lock_session"),
     path("", views.dashboard_view, name="dashboard"),
+    path("set-style/", views.set_trading_style_view, name="set_style"),
+    path("set-pair/", views.set_active_pair_view, name="set_pair"),
+    path("trades/close-all/", views.close_all_trades_view, name="close_all_trades"),
+    path("api/candle-timer/", views.candle_timer_api, name="candle_timer_api"),
     path("funding/", views.funding_view, name="funding"),
     path("calculator/", views.calculator_view, name="calculator"),
     path("journal/", views.journal_view, name="journal"),
@@ -622,12 +886,12 @@ urlpatterns = [
     path("api/duncan/", views.duncan_helper_api, name="duncan_api"),
 ]
 `,
-  },
-  {
-    path: 'core/views.py',
-    language: 'python',
-    summary: 'All page views (Gate with captcha + rate limit, Dashboard, Funding, Calculator, Journal, Settings) and Duncan helper endpoint.',
-    content: `import base64
+    },
+    {
+      path: 'core/views.py',
+      language: 'python',
+      summary: 'Views with persisted traded pair, 4-style switcher, live-only news calendar, inline Close All, and candle countdown API.',
+      content: `import base64
 import json
 from decimal import Decimal
 from django.conf import settings
@@ -639,12 +903,14 @@ from .forms import FundingLogForm, GateUnlockForm, JournalEntryForm, PositionCal
 from .models import FundingLog, JournalEntry, WorkspacePreference
 from .services import (
     PAIR_SYMBOLS,
+    compute_candle_timer,
     compute_signal_snapshot,
     fetch_live_rates,
     fetch_news_calendar,
     generate_captcha_svg,
     verify_secret_constant_time,
 )
+from .trading_styles import STYLE_BY_ID, TRADING_STYLES, get_effective_risk_pct
 
 
 def _get_prefs() -> WorkspacePreference:
@@ -657,6 +923,7 @@ def global_context(request):
         "prefs": _get_prefs(),
         "owner": settings.OWNER_PROFILE,
         "brand_name": "Aitken Trade",
+        "trading_styles": TRADING_STYLES,
     }
 
 
@@ -708,22 +975,85 @@ def lock_session_view(request):
     return redirect("welcome_gate")
 
 
+def _resolve_active_pair(request, prefs: WorkspacePreference) -> str:
+    """Keep the traded currency pair selected across reloads (open trade first)."""
+    requested = request.GET.get("pair")
+    if requested in PAIR_SYMBOLS:
+        prefs.active_pair = requested
+        prefs.save(update_fields=["active_pair", "updated_at"])
+        request.session["active_pair"] = requested
+        return requested
+    open_trade = JournalEntry.objects.filter(outcome="OPEN").first()
+    if open_trade and open_trade.pair in PAIR_SYMBOLS:
+        return open_trade.pair
+    saved = request.session.get("active_pair") or prefs.active_pair
+    return saved if saved in PAIR_SYMBOLS else "EUR/USD"
+
+
 def dashboard_view(request):
     prefs = _get_prefs()
-    pair = request.GET.get("pair", "EUR/USD")
-    if pair not in PAIR_SYMBOLS:
-        pair = "EUR/USD"
-    signal = compute_signal_snapshot(pair, float(prefs.default_balance), float(prefs.risk_percent))
-    news_events, news_rate_limited = fetch_news_calendar()
+    pair = _resolve_active_pair(request, prefs)
+    news_events, news_is_live, news_rate_limited = fetch_news_calendar()
+    signal = compute_signal_snapshot(
+        pair=pair,
+        balance=float(prefs.default_balance),
+        trading_style=prefs.trading_style,
+        news_events=news_events if news_is_live else [],
+    )
+    open_trades = list(JournalEntry.objects.filter(outcome="OPEN"))
+    open_pnl = sum((float(t.pnl) for t in open_trades), 0.0)
+    open_pairs = sorted({t.pair for t in open_trades})
     recent_trades = JournalEntry.objects.all()[:6]
+    enriched_styles = [
+        {**s, "status": signal["style_statuses"][s["id"]]}
+        for s in TRADING_STYLES
+    ]
     return render(request, "dashboard.html", {
         "pairs": list(PAIR_SYMBOLS.keys()),
         "selected_pair": pair,
         "signal": signal,
+        "enriched_styles": enriched_styles,
+        "open_trades": open_trades,
+        "open_pairs": open_pairs,
+        "open_pnl": round(open_pnl, 2),
         "news_events": news_events[:6],
+        "news_is_live": news_is_live,
         "news_rate_limited": news_rate_limited,
         "recent_trades": recent_trades,
     })
+
+
+@require_POST
+def set_trading_style_view(request):
+    style_id = request.POST.get("trading_style", "day")
+    if style_id in STYLE_BY_ID:
+        prefs = _get_prefs()
+        prefs.trading_style = style_id
+        prefs.risk_percent = Decimal(str(get_effective_risk_pct(style_id)))
+        prefs.save(update_fields=["trading_style", "risk_percent", "updated_at"])
+    return redirect("dashboard")
+
+
+@require_POST
+def set_active_pair_view(request):
+    pair = request.POST.get("pair", "EUR/USD")
+    if pair in PAIR_SYMBOLS:
+        prefs = _get_prefs()
+        prefs.active_pair = pair
+        prefs.save(update_fields=["active_pair", "updated_at"])
+        request.session["active_pair"] = pair
+    return redirect("dashboard")
+
+
+@require_POST
+def close_all_trades_view(_request):
+    JournalEntry.objects.filter(outcome="OPEN").update(outcome="BREAKEVEN")
+    return redirect("dashboard")
+
+
+def candle_timer_api(request):
+    interval = request.GET.get("interval", "15m")
+    return JsonResponse(compute_candle_timer(interval))
 
 
 def funding_view(request):
@@ -758,30 +1088,37 @@ def calculator_view(request):
     prefs = _get_prefs()
     result = None
     form = PositionCalcForm(request.POST or None, initial={
+        "pair": prefs.active_pair,
         "balance": float(prefs.default_balance),
-        "risk_percent": float(prefs.risk_percent),
+        "risk_percent": min(2.0, float(prefs.risk_percent)),
         "stop_loss_pips": 20,
     })
     if request.method == "POST" and form.is_valid():
         bal = form.cleaned_data["balance"]
-        risk_pct = form.cleaned_data["risk_percent"]
+        risk_pct = min(2.0, form.cleaned_data["risk_percent"])
         sl_pips = form.cleaned_data["stop_loss_pips"]
         pair = form.cleaned_data["pair"]
         pip_val = 9.0 if "JPY" in pair else 10.0
         risk_amount = bal * (risk_pct / 100.0)
         lots = max(0.01, round(risk_amount / (sl_pips * pip_val), 2))
-        result = {"pair": pair, "risk_amount": round(risk_amount, 2), "lots": lots, "sl_pips": sl_pips}
+        result = {"pair": pair, "risk_amount": round(risk_amount, 2), "lots": lots, "sl_pips": sl_pips, "risk_pct": risk_pct}
     return render(request, "calculator.html", {"form": form, "result": result})
 
 
 def journal_view(request):
+    prefs = _get_prefs()
     if request.method == "POST":
         form = JournalEntryForm(request.POST)
         if form.is_valid():
-            form.save()
+            entry = form.save()
+            # Keep traded pair active after executing a trade
+            if entry.pair in PAIR_SYMBOLS:
+                prefs.active_pair = entry.pair
+                prefs.save(update_fields=["active_pair", "updated_at"])
+                request.session["active_pair"] = entry.pair
             return redirect("journal")
     else:
-        form = JournalEntryForm()
+        form = JournalEntryForm(initial={"pair": prefs.active_pair, "trading_style": prefs.trading_style})
     return render(request, "journal.html", {
         "form": form,
         "entries": JournalEntry.objects.all()[:50],
@@ -815,19 +1152,21 @@ def duncan_helper_api(request):
     except Exception:
         question = ""
     prefs = _get_prefs()
+    risk_cap = min(2.0, float(prefs.risk_percent))
     reply = (
-        f"Hi, I'm Duncan inside Aitken Trade. Your current balance is {prefs.default_balance} {prefs.base_currency} "
-        f"with {prefs.risk_percent}% risk cap per trade. You asked: '{question or 'Quick checklist'}'. "
-        "Always check spread, upcoming high-impact news, and confirm manually in Pepperstone or Exness before placing real money."
+        f"Hi, I'm Duncan inside Aitken Trade. Active pair: {prefs.active_pair}, "
+        f"style: {prefs.trading_style.title()}, balance: {prefs.default_balance} {prefs.base_currency} "
+        f"(risk cap {risk_cap}%). You asked: '{question or 'Quick checklist'}'. "
+        "Always check spread, live scheduled news, and confirm manually inside your licensed broker before trading real money."
     )
     return JsonResponse({"reply": reply})
 `,
-  },
-  {
-    path: 'static/css/theme.css',
-    language: 'css',
-    summary: 'Stylish Fraunces + Manrope typography, 6 live animated ambient themes, and responsive layout styles.',
-    content: `:root {
+    },
+    {
+      path: 'static/css/theme.css',
+      language: 'css',
+      summary: 'Fraunces + Manrope typography, 6 live themes, Full Screen bar, pinned Exit control, and GO/WAIT/AVOID style badges.',
+      content: `:root {
   --bg: #071410;
   --surface: #0F261F;
   --border: #1B3D32;
@@ -846,20 +1185,10 @@ def duncan_helper_api(request):
 [data-theme="paper"] { --bg: #F7F5F0; --surface: #FFFFFF; --border: #E5E0D5; --text: #1C1917; --muted: #57534E; --accent: #B45309; --aura-1: rgba(245,158,11,.12); --aura-2: rgba(16,185,129,.1); }
 
 * { box-sizing: border-box; }
-body {
-  margin: 0;
-  font-family: "Manrope", system-ui, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  min-height: 100vh;
-}
+body { margin: 0; font-family: "Manrope", system-ui, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
 h1, h2, .brand { font-family: "Fraunces", Georgia, serif; }
 
-.live-orb {
-  position: fixed; width: 52vw; height: 52vw; border-radius: 50%;
-  filter: blur(80px); pointer-events: none; z-index: 0;
-  animation: drift 20s ease-in-out infinite;
-}
+.live-orb { position: fixed; width: 52vw; height: 52vw; border-radius: 50%; filter: blur(80px); pointer-events: none; z-index: 0; animation: drift 20s ease-in-out infinite; }
 .orb-1 { top: -20%; left: -10%; background: radial-gradient(circle, var(--aura-1), transparent 70%); }
 .orb-2 { bottom: -22%; right: -8%; background: radial-gradient(circle, var(--aura-2), transparent 70%); animation-direction: reverse; }
 [data-ambient="off"] .live-orb { animation: none; }
@@ -872,21 +1201,28 @@ h1, h2, .brand { font-family: "Fraunces", Georgia, serif; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 18px; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; }
 .btn { background: var(--accent); color: #111; border: none; border-radius: 8px; padding: 10px 18px; font-weight: 700; cursor: pointer; text-decoration: none; display: inline-block; }
+.btn-danger { background: #E11D48; color: #FFF; border: none; border-radius: 8px; padding: 7px 12px; font-weight: 700; cursor: pointer; }
 .btn-outline { background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 16px; cursor: pointer; text-decoration: none; }
+.badge-go { background: #059669; color: #FFF; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 700; }
+.badge-wait { background: #F59E0B; color: #111; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 700; }
+.badge-avoid { background: #E11D48; color: #FFF; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 700; }
+.fs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+.fs-pinned-right { position: sticky; right: 0; display: flex; align-items: center; gap: 6px; padding-left: 8px; background: var(--surface); }
+.timer-pill { font-family: monospace; font-size: 12px; font-weight: 700; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); white-space: nowrap; }
 input, select, textarea { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: rgba(0,0,0,.22); color: var(--text); margin: 4px 0 12px; }
 [data-theme="paper"] input, [data-theme="paper"] select, [data-theme="paper"] textarea { background: #FFF; }
 .footer { border-top: 1px solid var(--border); margin-top: 40px; padding-top: 22px; font-size: 13px; color: var(--muted); display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 18px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
 `,
-  },
-  {
-    path: 'templates/base.html',
-    language: 'html',
-    summary: 'Master layout with live ambient orbs, navigation, Settings icon, and Duncan helper.',
-    content: `{% load static %}
+    },
+    {
+      path: 'templates/base.html',
+      language: 'html',
+      summary: 'Master layout with live ambient orbs, navigation, Settings, and automatic day/evening ambiance support.',
+      content: `{% load static %}
 <!doctype html>
-<html lang="en" data-theme="{{ prefs.theme }}" data-ambient="{% if prefs.ambient_motion %}on{% else %}off{% endif %}">
+<html lang="en" data-theme="{{ prefs.theme }}" data-scene="{{ prefs.scene_mode }}" data-ambient="{% if prefs.ambient_motion %}on{% else %}off{% endif %}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -917,12 +1253,12 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
 </body>
 </html>
 `,
-  },
-  {
-    path: 'templates/partials/footer.html',
-    language: 'html',
-    summary: 'Owner contact footer displaying Duncan Kivindyo, phone, WhatsApp, email, location, and desk hours.',
-    content: `<footer class="footer">
+    },
+    {
+      path: 'templates/partials/footer.html',
+      language: 'html',
+      summary: 'Owner contact footer displaying Duncan Kivindyo, phone, email, location, and desk hours.',
+      content: `<footer class="footer">
   <div>
     <div class="brand" style="font-size:20px;color:var(--text);">Aitken <span style="color:var(--accent);">Trade</span></div>
     <p>{{ prefs.owner_name }} · {{ owner.role_title }}</p>
@@ -934,23 +1270,23 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
     <div>Hours: {{ owner.trading_hours }}</div>
   </div>
   <div>
-    <p>© 2026 {{ prefs.owner_name }} · Aitken Trade</p>
+    <p>© 2027 {{ prefs.owner_name }} · Aitken Trade</p>
     <p>Research &amp; risk desk only. Confirm live orders inside your licensed broker.</p>
   </div>
 </footer>
 `,
-  },
-  {
-    path: 'templates/welcome_gate.html',
-    language: 'html',
-    summary: 'Clickable welcome gate with copy/paste blocking, SVG human check captcha, and private code entry.',
-    content: `{% extends "base.html" %}
+    },
+    {
+      path: 'templates/welcome_gate.html',
+      language: 'html',
+      summary: 'Editorial welcome gate with copy/paste blocking, SVG human check captcha, and private code entry.',
+      content: `{% extends "base.html" %}
 {% block content %}
 <div class="grid-2" oncopy="return false" oncut="return false" onpaste="return false" oncontextmenu="return false">
   <section class="card">
     <p style="color:var(--accent);font-size:12px;letter-spacing:.18em;text-transform:uppercase;">Private Trading Desk</p>
     <h1 style="font-size:44px;margin:8px 0;">Precision signals. Calm execution.</h1>
-    <p style="color:var(--muted);">Live market rates, 6-model Buy/Sell/Wait consensus, multi-horizon sizing, and manual Pepperstone &amp; Exness handoff.</p>
+    <p style="color:var(--muted);">Live market rates, style-aware timing (Scalping / Day / Swing / Position), 1–2% risk cap, and manual execution inside your licensed broker.</p>
     <p><strong>USD / KES:</strong> {{ usd_kes|floatformat:2 }}</p>
   </section>
   <section class="card">
@@ -966,128 +1302,216 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
 </div>
 {% endblock %}
 `,
-  },
-  {
-    path: 'templates/dashboard.html',
-    language: 'html',
-    summary: 'Main signal desk with pair selector, live 6-model consensus, broker handoff, and upcoming news.',
-    content: `{% extends "base.html" %}
+    },
+    {
+      path: 'templates/dashboard.html',
+      language: 'html',
+      summary: 'Signal desk with 4-style switcher (GO/WAIT/AVOID), live bar-formation countdown clock, pinned Exit, inline Close All, and live-only news.',
+      content: `{% extends "base.html" %}
 {% block content %}
 <div class="card">
-  <h1>Signal Alert Desk — {{ signal.pair }}</h1>
-  <form method="get" style="max-width:260px;">
-    <select name="pair" onchange="this.form.submit()">
-      {% for p in pairs %}
-      <option value="{{ p }}" {% if p == selected_pair %}selected{% endif %}>{{ p }}</option>
-      {% endfor %}
-    </select>
-  </form>
+  <!-- Single-row toolbar: Pair + Style + Candle Timer on left, Open Trades / Close All / Reset pinned -->
+  <div class="fs-toolbar">
+    <form method="get" style="display:flex;align-items:center;gap:8px;margin:0;">
+      <select name="pair" onchange="this.form.submit()" style="width:auto;margin:0;">
+        {% for p in pairs %}
+        <option value="{{ p }}" {% if p == selected_pair %}selected{% endif %}>{{ p }}</option>
+        {% endfor %}
+      </select>
+    </form>
+
+    <form method="post" action="{% url 'set_style' %}" style="display:flex;align-items:center;gap:6px;margin:0;">
+      {% csrf_token %}
+      <select name="trading_style" onchange="this.form.submit()" style="width:auto;margin:0;">
+        {% for s in enriched_styles %}
+        <option value="{{ s.id }}" {% if s.id == signal.trading_style %}selected{% endif %}>
+          {{ s.label }} · {{ s.status.readiness }} ({{ s.primary_interval|upper }})
+        </option>
+        {% endfor %}
+      </select>
+    </form>
+
+    <span id="candle-timer" class="timer-pill" data-remaining="{{ signal.candle_timer.remaining_seconds }}">
+      {{ signal.candle_timer.label }} · {{ signal.candle_timer.phase }}
+    </span>
+
+    <div class="fs-pinned-right">
+      {% if open_trades %}
+      <span style="font-size:12px;white-space:nowrap;">
+        {{ open_trades|length }} open ({{ open_pairs|join:", " }}) · {{ open_pnl }} {{ prefs.base_currency }}
+      </span>
+      <form method="post" action="{% url 'close_all_trades' %}" style="margin:0;">
+        {% csrf_token %}
+        <button type="submit" class="btn-danger">Close All</button>
+      </form>
+      {% endif %}
+      <a href="{% url 'dashboard' %}" class="btn-outline" style="padding:6px 10px;font-size:12px;">Reset</a>
+    </div>
+  </div>
+
+  <h1>{{ signal.pair }} — {{ signal.style_label }} ({{ signal.interval|upper }})</h1>
   <div class="grid-2">
     <div>
       <h2>{{ signal.action }} · {{ signal.price }}</h2>
-      <p>Votes: {{ signal.buy_votes }} Buy / {{ signal.sell_votes }} Sell</p>
-      <p>Suggested Lot Size: <strong>{{ signal.lots }}</strong> · Risk Cap: <strong>{{ signal.risk_amount }} {{ prefs.base_currency }}</strong></p>
+      <p>1H HTF Filter: <strong>{{ signal.htf_1h_action }}</strong> · Votes: {{ signal.buy_votes }} Buy / {{ signal.sell_votes }} Sell</p>
+      <p>Suggested Lots: <strong>{{ signal.lots }}</strong> · Risk Cap: <strong>{{ signal.risk_pct }}% ({{ signal.risk_amount }} {{ prefs.base_currency }})</strong></p>
+      {% if signal.news_paused %}<p style="color:#FB7185;"><strong>High-Impact News Pause Active</strong></p>{% endif %}
       <p style="color:var(--muted);">{{ signal.note }}</p>
     </div>
     <div>
-      <h3>Upcoming News</h3>
-      {% if news_rate_limited %}
-        <p style="color:var(--muted);">Forex Factory calendar cooling down (rate-limited). Check your broker calendar directly.</p>
+      <h3>Upcoming High-Impact News {% if news_is_live %}<span class="badge-go">LIVE</span>{% else %}<span class="badge-wait">UNAVAILABLE</span>{% endif %}</h3>
+      {% if news_events %}
+        <ul>
+          {% for ev in news_events %}
+          <li>{{ ev.country }} · {{ ev.title }} ({{ ev.impact }}) — in {{ ev.minutes_until }}m</li>
+          {% endfor %}
+        </ul>
+      {% elif news_is_live %}
+        <p style="color:var(--muted);">No remaining high- or medium-impact news scheduled for this week.</p>
       {% else %}
-        <ul>{% for ev in news_events %}<li>{{ ev.country }} · {{ ev.title }} ({{ ev.impact }})</li>{% empty %}<li>No upcoming events.</li>{% endfor %}</ul>
+        <p style="color:var(--muted);">Live economic calendar unavailable or cooling down. No placeholder events are shown.</p>
       {% endif %}
     </div>
   </div>
 </div>
+
+<div class="card">
+  <h2>Trading Style Matrix (Synced 1–2% Risk Cap)</h2>
+  <table>
+    <thead><tr><th>Status</th><th>Style</th><th>Hold</th><th>Frequency</th><th>Screen Time</th><th>Key Cost</th><th>Risk</th><th>Reason</th></tr></thead>
+    <tbody>
+      {% for s in enriched_styles %}
+      <tr>
+        <td>
+          {% if s.status.readiness == "GO" %}<span class="badge-go">GO</span>
+          {% elif s.status.readiness == "AVOID" %}<span class="badge-avoid">AVOID</span>
+          {% else %}<span class="badge-wait">WAIT</span>{% endif %}
+        </td>
+        <td><strong>{{ s.label }}</strong> ({{ s.primary_interval|upper }})</td>
+        <td>{{ s.holding_time }}</td>
+        <td>{{ s.frequency }}</td>
+        <td>{{ s.screen_time }}</td>
+        <td>{{ s.key_cost }}</td>
+        <td>{{ s.default_risk_pct }}%</td>
+        <td>{{ s.status.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
 <div class="card">
   <h2>Recent Journal Trades</h2>
   <table>
-    <thead><tr><th>Pair</th><th>Side</th><th>Lots</th><th>Broker</th><th>Outcome</th><th>P&amp;L</th></tr></thead>
+    <thead><tr><th>Pair</th><th>Side</th><th>Style</th><th>Lots</th><th>Outcome</th><th>P&amp;L</th></tr></thead>
     <tbody>
       {% for t in recent_trades %}
-      <tr><td>{{ t.pair }}</td><td>{{ t.direction }}</td><td>{{ t.lots }}</td><td>{{ t.broker }}</td><td>{{ t.outcome }}</td><td>{{ t.pnl }}</td></tr>
+      <tr><td>{{ t.pair }}</td><td>{{ t.direction }}</td><td>{{ t.trading_style }}</td><td>{{ t.lots }}</td><td>{{ t.outcome }}</td><td>{{ t.pnl }}</td></tr>
       {% empty %}<tr><td colspan="6">No trades logged yet.</td></tr>{% endfor %}
     </tbody>
   </table>
 </div>
+
+<script>
+  // Live bar formation countdown timer (updates every second)
+  (function () {
+    const el = document.getElementById("candle-timer");
+    if (!el) return;
+    let rem = parseInt(el.dataset.remaining || "0", 10);
+    setInterval(() => {
+      if (rem > 0) rem -= 1;
+      const h = Math.floor(rem / 3600);
+      const m = Math.floor((rem % 3600) / 60);
+      const s = rem % 60;
+      const pad = (n) => String(n).padStart(2, "0");
+      el.textContent = (h > 0 ? pad(h) + ":" : "") + pad(m) + ":" + pad(s);
+    }, 1000);
+  })();
+</script>
 {% endblock %}
 `,
-  },
-  {
-    path: 'templates/funding.html',
-    language: 'html',
-    summary: 'Simulated funding ledger with live FX conversion (KES, USD, EUR, GBP, etc.).',
-    content: `{% extends "base.html" %}
+    },
+    {
+      path: 'templates/funding.html',
+      language: 'html',
+      summary: 'Simulated funding ledger with live FX conversion (KES, USD, EUR, GBP, etc.).',
+      content: `{% extends "base.html" %}
 {% block content %}
 <div class="grid-2">
   <section class="card">
     <h1>Simulated Funding Ledger</h1>
     <p style="color:var(--muted);">Paper planning budget: <strong>{{ prefs.default_balance }} {{ prefs.base_currency }}</strong></p>
-    <form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn" type="submit">Log Funding Entry</button></form>
+    <form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn" type="submit">Log Simulation Entry</button></form>
   </section>
   <section class="card">
     <h2>Recent Entries</h2>
     <table>
       <thead><tr><th>Action</th><th>Method</th><th>Input</th><th>Credited</th></tr></thead>
-      <tbody>{% for row in logs %}<tr><td>{{ row.action }}</td><td>{{ row.method }}</td><td>{{ row.input_amount }} {{ row.input_currency }}</td><td>{{ row.credited_amount }} {{ row.credited_currency }}</td></tr>{% empty %}<tr><td colspan="4">No entries yet.</td></tr>{% endfor %}</tbody>
-    </table>
-  </section>
-</div>
-{% endblock %}
-`,
-  },
-  {
-    path: 'templates/calculator.html',
-    language: 'html',
-    summary: 'Position size & lot calculator.',
-    content: `{% extends "base.html" %}
-{% block content %}
-<div class="card" style="max-width:560px;">
-  <h1>Position Size Calculator</h1>
-  <form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn" type="submit">Calculate Lots</button></form>
-  {% if result %}
-  <hr style="border-color:var(--border);margin:20px 0;" />
-  <p><strong>{{ result.pair }}</strong> · Risk Cap: <strong>{{ result.risk_amount }} {{ prefs.base_currency }}</strong> · Stop Loss: {{ result.sl_pips }} pips</p>
-  <h2 style="color:var(--accent);">Recommended Size: {{ result.lots }} lots</h2>
-  {% endif %}
-</div>
-{% endblock %}
-`,
-  },
-  {
-    path: 'templates/journal.html',
-    language: 'html',
-    summary: 'Full CRUD trading journal with delete button.',
-    content: `{% extends "base.html" %}
-{% block content %}
-<div class="grid-2">
-  <section class="card">
-    <h1>Log Trade</h1>
-    <form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn" type="submit">Save Trade</button></form>
-  </section>
-  <section class="card">
-    <h2>Journal History</h2>
-    <table>
-      <thead><tr><th>Pair</th><th>Side</th><th>Lots</th><th>Outcome</th><th>P&amp;L</th><th></th></tr></thead>
       <tbody>
-      {% for e in entries %}
-        <tr>
-          <td>{{ e.pair }}</td><td>{{ e.direction }}</td><td>{{ e.lots }}</td><td>{{ e.outcome }}</td><td>{{ e.pnl }}</td>
-          <td><form method="post" action="{% url 'delete_journal' e.pk %}">{% csrf_token %}<button class="btn-outline" type="submit">Delete</button></form></td>
-        </tr>
-      {% empty %}<tr><td colspan="6">No trades logged yet.</td></tr>{% endfor %}
+        {% for log in logs %}
+        <tr><td>{{ log.action }}</td><td>{{ log.method }}</td><td>{{ log.input_amount }} {{ log.input_currency }}</td><td>{{ log.credited_amount }} {{ log.credited_currency }}</td></tr>
+        {% empty %}<tr><td colspan="4">No simulated deposits yet.</td></tr>{% endfor %}
       </tbody>
     </table>
   </section>
 </div>
 {% endblock %}
 `,
-  },
-  {
-    path: 'templates/settings.html',
-    language: 'html',
-    summary: 'Live theme switcher, currency, default balance, SMS phone, and customizable footer details.',
-    content: `{% extends "base.html" %}
+    },
+    {
+      path: 'templates/calculator.html',
+      language: 'html',
+      summary: 'Position size & lot calculator enforcing the strict 1–2% risk cap across all 9 pairs.',
+      content: `{% extends "base.html" %}
+{% block content %}
+<div class="card" style="max-width:560px;">
+  <h1>Position Size Calculator (Max 2% Risk)</h1>
+  <form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn" type="submit">Calculate Lots</button></form>
+  {% if result %}
+  <hr style="border-color:var(--border);margin:18px 0;" />
+  <p><strong>{{ result.pair }}</strong> · Risk Cap: <strong>{{ result.risk_pct }}% ({{ result.risk_amount }} {{ prefs.base_currency }})</strong></p>
+  <h2>Suggested Lot Size: {{ result.lots }}</h2>
+  {% endif %}
+</div>
+{% endblock %}
+`,
+    },
+    {
+      path: 'templates/journal.html',
+      language: 'html',
+      summary: 'Trade journal with style tracking, persistent active pair, and delete confirmation.',
+      content: `{% extends "base.html" %}
+{% block content %}
+<div class="grid-2">
+  <section class="card">
+    <h1>Log Trade</h1>
+    <form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn" type="submit">Save Entry</button></form>
+  </section>
+  <section class="card">
+    <h2>History</h2>
+    <table>
+      <thead><tr><th>Pair</th><th>Side</th><th>Style</th><th>Lots</th><th>Outcome</th><th>P&amp;L</th><th></th></tr></thead>
+      <tbody>
+        {% for e in entries %}
+        <tr>
+          <td>{{ e.pair }}</td><td>{{ e.direction }}</td><td>{{ e.trading_style }}</td><td>{{ e.lots }}</td><td>{{ e.outcome }}</td><td>{{ e.pnl }}</td>
+          <td>
+            <form method="post" action="{% url 'delete_journal' e.pk %}">{% csrf_token %}<button class="btn-outline" type="submit">Delete</button></form>
+          </td>
+        </tr>
+        {% empty %}<tr><td colspan="7">No journal entries yet.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </section>
+</div>
+{% endblock %}
+`,
+    },
+    {
+      path: 'templates/settings.html',
+      language: 'html',
+      summary: 'Theme switcher, auto day/evening scene mode, trading style, active pair, 1–2% risk cap, and footer profile.',
+      content: `{% extends "base.html" %}
 {% block content %}
 <div class="card" style="max-width:640px;">
   <h1>Settings &amp; Profile</h1>
@@ -1095,19 +1519,24 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
 </div>
 {% endblock %}
 `,
-  },
-];
+    },
+  ];
 
-export const DJANGO_SETUP_INSTRUCTIONS = `1. Create a folder and copy each file into the exact structure shown above.
-2. Create & activate a virtual environment:
-   python -m venv .venv && source .venv/bin/activate
-3. Install dependencies:
-   pip install -r requirements.txt
-4. Copy .env.example to .env and set DJANGO_SECRET_KEY and DJANGO_ACCESS_CODE.
-5. Run migrations & create admin user:
-   python manage.py makemigrations core
-   python manage.py migrate
-   python manage.py createsuperuser
-6. Collect static assets and run with Gunicorn (multiple workers for high traffic):
-   python manage.py collectstatic --noinput
-   gunicorn aitken_trade.wsgi:application --workers 4 --threads 4 --bind 0.0.0.0:8000`;
+  return {
+    tree: DJANGO_PROJECT_TREE,
+    setup: DJANGO_SETUP_INSTRUCTIONS,
+    files,
+    syncedAt,
+    syncedFeatures: [
+      `${TRADING_STYLES.length} trading styles (${TRADING_STYLES.map((s) => s.shortLabel).join(' / ')}) with GO/WAIT/AVOID readiness`,
+      `${ALL_PAIRS.length} currency pairs & metals synced directly from live app config`,
+      'Strict 1–2% max risk cap enforced in models, forms & signals',
+      'Live-only Forex Factory news calendar (zero fake CPI fallback)',
+      'Traded currency pair persistence (open trade first)',
+      'Live bar-formation countdown clock & inline Close All beside Reset',
+    ],
+  };
+}
+
+// Legacy static export kept for compatibility; /api/django-vault/files calls buildDjangoBlueprint() live.
+export const DJANGO_BLUEPRINT_FILES: DjangoBlueprintFile[] = buildDjangoBlueprint().files;

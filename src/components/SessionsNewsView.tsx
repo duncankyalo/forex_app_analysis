@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Bell, BellOff, AlertCircle } from 'lucide-react';
 import type { EconomicEvent, ForexPair, NewsAlertPref } from '../types/trading';
-import { ECONOMIC_EVENTS, FOREX_SESSIONS, isSessionOpen } from '../lib/forexMath';
+import { FOREX_SESSIONS, isSessionOpen } from '../lib/forexMath';
 import { PAIR_TRADING_WINDOWS, getPairCurrentSlotRating } from '../lib/globalFactors';
 
 interface SessionsNewsViewProps {
@@ -9,6 +9,7 @@ interface SessionsNewsViewProps {
   newsAlerts: NewsAlertPref[];
   onToggleAlert: (ev: EconomicEvent, enabled: boolean, minutesBefore: number) => Promise<void> | void;
   liveEvents?: EconomicEvent[] | null;
+  newsIsLive?: boolean;
   newsUpdatedAt?: string;
 }
 
@@ -17,6 +18,7 @@ export function SessionsNewsView({
   newsAlerts,
   onToggleAlert,
   liveEvents,
+  newsIsLive = false,
   newsUpdatedAt,
 }: SessionsNewsViewProps) {
   const [currencyFilter, setCurrencyFilter] = useState('ALL');
@@ -32,8 +34,8 @@ export function SessionsNewsView({
     return m;
   }, [newsAlerts]);
 
-  const isNewsLive = Boolean(liveEvents && liveEvents.length > 0);
-  const eventsSource = isNewsLive ? liveEvents! : ECONOMIC_EVENTS;
+  const isNewsLive = Boolean(newsIsLive);
+  const eventsSource = liveEvents ?? [];
 
   const filteredEvents = eventsSource.filter(
     (ev) => currencyFilter === 'ALL' || ev.currency === currencyFilter,
@@ -315,7 +317,7 @@ export function SessionsNewsView({
             >
               {isNewsLive
                 ? `LIVE CALENDAR${newsUpdatedAt ? ` · ${newsUpdatedAt.slice(11, 16)} UTC` : ''}`
-                : 'SAMPLE EVENTS'}
+                : 'CALENDAR UNAVAILABLE'}
             </span>
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-md">
@@ -348,7 +350,21 @@ export function SessionsNewsView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {filteredEvents.map((ev) => {
+              {filteredEvents.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400"
+                  >
+                    {isNewsLive
+                      ? currencyFilter === 'ALL'
+                        ? 'No remaining high- or medium-impact economic releases scheduled for this week.'
+                        : `No remaining high- or medium-impact releases scheduled for ${currencyFilter} this week.`
+                      : 'Live economic calendar feed is temporarily unavailable or cooling down. No placeholder events are shown so alerts stay accurate.'}
+                  </td>
+                </tr>
+              ) : (
+                filteredEvents.map((ev) => {
                 const pref = alertMap.get(ev.eventCode);
                 const enabled = pref?.enabled ?? false;
                 const lead = pref?.minutesBefore ?? 15;
@@ -414,7 +430,8 @@ export function SessionsNewsView({
                     </td>
                   </tr>
                 );
-              })}
+              })
+              )}
             </tbody>
           </table>
         </div>
