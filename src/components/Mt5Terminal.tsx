@@ -28,6 +28,7 @@ import {
 import type { ScalpSignalResult } from '../lib/scalpEngine';
 import type { MultiPairDataset } from '../lib/quantEngine';
 import { LS_ACTIVE_PAIR_KEY } from '../lib/tradingStyles';
+import { MarketClosedCompactBadge } from './MarketClosedDeskBanner';
 import {
   type Mt5AccountState,
   type Mt5ChartStyle,
@@ -1913,6 +1914,7 @@ export function Mt5Terminal({
               </div>
             );
           })()}
+          <MarketClosedCompactBadge nowMs={Date.now()} liveFeedClosed={isMarketClosed} />
           <button
             type="button"
             onClick={() => setResetOpen((v) => !v)}

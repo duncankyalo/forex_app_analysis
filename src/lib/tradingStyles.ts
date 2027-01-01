@@ -113,6 +113,164 @@ export function saveTradingStyle(id: TradingStyleId): void {
   }
 }
 
+export function chartIntervalToTradingStyle(
+  iv: '1' | '5' | '15' | '60' | '240' | 'D' | 'W' | 'M',
+): TradingStyleId {
+  if (iv === '1' || iv === '5') return 'scalping';
+  if (iv === '15' || iv === '60') return 'day';
+  if (iv === '240' || iv === 'D') return 'swing';
+  return 'position';
+}
+
+export interface MarketClosureState {
+  closed: boolean;
+  kind: 'OPEN' | 'HOLIDAY' | 'WEEKEND' | 'FEED_CLOSED';
+  title: string;
+  reason: string;
+  badgeLabel: string;
+  reopenLabel: string;
+  countdownLabel: string;
+  desks: { name: string; status: 'CLOSED' | 'HOLIDAY' | 'OPEN' }[];
+}
+
+function formatCountdownMs(ms: number): string {
+  if (ms <= 0) return 'Opening soon';
+  const totalMin = Math.floor(ms / 60_000);
+  const d = Math.floor(totalMin / 1440);
+  const h = Math.floor((totalMin % 1440) / 60);
+  const m = totalMin % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function nextInterbankOpenUtc(nowMs: number): Date {
+  const cur = new Date(nowMs);
+  const day = cur.getUTCDay();
+  const month = cur.getUTCMonth(); // 0=Jan, 11=Dec
+  const date = cur.getUTCDate();
+
+  // If currently Jan 1 (New Year's Day), reopen next weekday 22:00 UTC or Sunday 21:00 UTC
+  if (month === 0 && date === 1) {
+    // Fri Jan 1, 2027 -> next open Sun Jan 3, 2027 21:00 UTC (Mon 00:00 EAT)
+    const d = new Date(Date.UTC(cur.getUTCFullYear(), month, date, 21, 0, 0));
+    const dow = d.getUTCDay();
+    if (dow === 5) d.setUTCDate(date + 2);
+    else if (dow === 6) d.setUTCDate(date + 1);
+    return d;
+  }
+  if (month === 11 && date === 25) {
+    const d = new Date(Date.UTC(cur.getUTCFullYear(), month, date, 21, 0, 0));
+    const dow = d.getUTCDay();
+    if (dow === 5) d.setUTCDate(date + 2);
+    else if (dow === 6) d.setUTCDate(date + 1);
+    return d;
+  }
+
+  // Standard weekend: next Sunday 21:00 UTC (Mon 00:00 EAT)
+  const target = new Date(Date.UTC(cur.getUTCFullYear(), month, date, 21, 0, 0));
+  const daysToSun = day === 0 ? 0 : 7 - day;
+  target.setUTCDate(date + daysToSun);
+  if (target.getTime() <= nowMs) {
+    target.setUTCDate(target.getUTCDate() + 1);
+  }
+  return target;
+}
+
+export function getMarketClosureState(
+  nowMs: number,
+  liveFeedClosed = false,
+): MarketClosureState {
+  const d = new Date(nowMs);
+  const utcDay = d.getUTCDay();
+  const utcHour = d.getUTCHours() + d.getUTCMinutes() / 60;
+  const month = d.getUTCMonth();
+  const date = d.getUTCDate();
+
+  const isNewYear = month === 0 && date === 1;
+  const isChristmas = month === 11 && date === 25;
+  const isWeekend =
+    utcDay === 6 || (utcDay === 0 && utcHour < 21) || (utcDay === 5 && utcHour >= 22);
+
+  if (!isNewYear && !isChristmas && !isWeekend && !liveFeedClosed) {
+    return {
+      closed: false,
+      kind: 'OPEN',
+      title: 'Markets Open',
+      reason: 'Interbank liquidity active.',
+      badgeLabel: 'LIVE',
+      reopenLabel: '',
+      countdownLabel: '',
+      desks: [
+        { name: 'London', status: utcHour >= 7 && utcHour < 16 ? 'OPEN' : 'CLOSED' },
+        { name: 'New York', status: utcHour >= 12 && utcHour < 21 ? 'OPEN' : 'CLOSED' },
+        { name: 'Tokyo', status: utcHour >= 0 && utcHour < 9 ? 'OPEN' : 'CLOSED' },
+      ],
+    };
+  }
+
+  const reopen = nextInterbankOpenUtc(nowMs);
+  const reopenEat = new Date(reopen.getTime() + 3 * 3600_000);
+  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const hh = String(reopenEat.getUTCHours()).padStart(2, '0');
+  const mm = String(reopenEat.getUTCMinutes()).padStart(2, '0');
+  const reopenLabel = `${dayNames[reopenEat.getUTCDay()]} ${hh}:${mm} EAT`;
+  const countdownLabel = formatCountdownMs(reopen.getTime() - nowMs);
+
+  if (isNewYear || isChristmas) {
+    const holidayName = isNewYear ? "New Year's Day" : 'Christmas Day';
+    return {
+      closed: true,
+      kind: 'HOLIDAY',
+      title: `${holidayName} — Markets Resting`,
+      reason:
+        'Global banking centers are closed for the public holiday. Live quotes are frozen or illiquid—protect capital and review setups instead of forcing orders.',
+      badgeLabel: isNewYear ? 'CLOSED · HOLIDAY' : 'CLOSED · XMAS',
+      reopenLabel,
+      countdownLabel,
+      desks: [
+        { name: 'London', status: 'HOLIDAY' },
+        { name: 'New York', status: 'HOLIDAY' },
+        { name: 'Tokyo', status: 'HOLIDAY' },
+      ],
+    };
+  }
+
+  if (isWeekend) {
+    return {
+      closed: true,
+      kind: 'WEEKEND',
+      title: 'Weekend Close — Interbank Offline',
+      reason:
+        'Global FX desks are closed for the weekend. Avoid orders now—weekend gaps and Sunday open spreads can spike sharply.',
+      badgeLabel: 'CLOSED · WEEKEND',
+      reopenLabel,
+      countdownLabel,
+      desks: [
+        { name: 'London', status: 'CLOSED' },
+        { name: 'New York', status: 'CLOSED' },
+        { name: 'Tokyo', status: 'CLOSED' },
+      ],
+    };
+  }
+
+  return {
+    closed: true,
+    kind: 'FEED_CLOSED',
+    title: 'After Hours — Live Feed Paused',
+    reason:
+      'Price feed indicates the market for this instrument is currently closed or between sessions. Confirm broker hours before entering.',
+    badgeLabel: 'MARKET CLOSED',
+    reopenLabel,
+    countdownLabel,
+    desks: [
+      { name: 'London', status: 'CLOSED' },
+      { name: 'New York', status: 'CLOSED' },
+      { name: 'Tokyo', status: 'CLOSED' },
+    ],
+  };
+}
+
 export function evaluateTraderStyleStatuses(params: {
   matrixSignals: Partial<Record<ScalpInterval, ScalpSignalResult>>;
   volLiq: VolLiqAssessment | null;

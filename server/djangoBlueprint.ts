@@ -352,6 +352,18 @@ def get_effective_risk_pct(style_id: str | None) -> float:
     return min(MAX_ALLOWED_RISK_PCT, float(spec["default_risk_pct"]))
 
 
+def interval_to_trading_style(interval: str | None) -> str:
+    """Two-way sync: map any clicked chart timeframe to its matching trader style."""
+    iv = (interval or "").lower()
+    if iv in ("1", "1m", "5", "5m"):
+        return "scalping"
+    if iv in ("15", "15m", "60", "1h"):
+        return "day"
+    if iv in ("240", "4h", "d", "1d"):
+        return "swing"
+    return "position"
+
+
 def evaluate_style_statuses(
     timeframe_actions: dict[str, str],
     market_closed: bool = False,
@@ -678,6 +690,47 @@ def compute_candle_timer(interval: str) -> dict:
     return {"interval": interval, "remaining_seconds": remaining, "label": label, "phase": phase, "progress_pct": pct}
 
 
+def get_market_closure_state(live_closed: bool = False) -> dict:
+    """Detect New Year's Day, Christmas Day, weekends (Fri 22:00-Sun 21:00 UTC), or paused feeds."""
+    now = datetime.now(timezone.utc)
+    dow = now.weekday()  # Mon=0 .. Sun=6
+    hour = now.hour + now.minute / 60.0
+    is_new_year = now.month == 1 and now.day == 1
+    is_christmas = now.month == 12 and now.day == 25
+    is_weekend = dow == 5 or (dow == 6 and hour < 21) or (dow == 4 and hour >= 22)
+
+    if not is_new_year and not is_christmas and not is_weekend and not live_closed:
+        return {"closed": False, "badge_label": "LIVE", "title": "Markets Open", "reason": "", "desks": []}
+
+    holiday_name = "New Year's Day" if is_new_year else ("Christmas Day" if is_christmas else "")
+    if holiday_name:
+        return {
+            "closed": True,
+            "badge_label": "CLOSED · HOLIDAY",
+            "title": f"{holiday_name} — Markets Resting",
+            "reason": "Global banking centers are closed for the public holiday. Review setups and journal instead of forcing orders.",
+            "reopen_label": "Sun 21:00 UTC / Mon 00:00 EAT",
+            "desks": [{"name": "London", "status": "HOLIDAY"}, {"name": "New York", "status": "HOLIDAY"}, {"name": "Tokyo", "status": "HOLIDAY"}],
+        }
+    if is_weekend:
+        return {
+            "closed": True,
+            "badge_label": "CLOSED · WEEKEND",
+            "title": "Weekend Close — Interbank Offline",
+            "reason": "Global FX desks are closed for the weekend. Avoid orders until Sunday reopen.",
+            "reopen_label": "Sun 21:00 UTC / Mon 00:00 EAT",
+            "desks": [{"name": "London", "status": "CLOSED"}, {"name": "New York", "status": "CLOSED"}, {"name": "Tokyo", "status": "CLOSED"}],
+        }
+    return {
+        "closed": True,
+        "badge_label": "MARKET CLOSED",
+        "title": "After Hours — Live Feed Paused",
+        "reason": "Feed indicates this instrument is currently closed or between sessions.",
+        "reopen_label": "Check broker session schedule",
+        "desks": [{"name": "London", "status": "CLOSED"}, {"name": "New York", "status": "CLOSED"}, {"name": "Tokyo", "status": "CLOSED"}],
+    }
+
+
 def fetch_live_rates() -> dict:
     cached = cache.get("aitken_rates")
     if cached:
@@ -908,9 +961,10 @@ from .services import (
     fetch_live_rates,
     fetch_news_calendar,
     generate_captcha_svg,
+    get_market_closure_state,
     verify_secret_constant_time,
 )
-from .trading_styles import STYLE_BY_ID, TRADING_STYLES, get_effective_risk_pct
+from .trading_styles import STYLE_BY_ID, TRADING_STYLES, get_effective_risk_pct, interval_to_trading_style
 
 
 def _get_prefs() -> WorkspacePreference:
@@ -993,6 +1047,14 @@ def _resolve_active_pair(request, prefs: WorkspacePreference) -> str:
 def dashboard_view(request):
     prefs = _get_prefs()
     pair = _resolve_active_pair(request, prefs)
+    # Two-way sync: clicking any chart timeframe updates trading_style & 1-2% risk cap automatically
+    clicked_iv = request.GET.get("interval")
+    if clicked_iv:
+        matched_style = interval_to_trading_style(clicked_iv)
+        if matched_style in STYLE_BY_ID and matched_style != prefs.trading_style:
+            prefs.trading_style = matched_style
+            prefs.risk_percent = Decimal(str(get_effective_risk_pct(matched_style)))
+            prefs.save(update_fields=["trading_style", "risk_percent", "updated_at"])
     news_events, news_is_live, news_rate_limited = fetch_news_calendar()
     signal = compute_signal_snapshot(
         pair=pair,
@@ -1000,6 +1062,7 @@ def dashboard_view(request):
         trading_style=prefs.trading_style,
         news_events=news_events if news_is_live else [],
     )
+    market_closure = get_market_closure_state(live_closed=(signal["price"] == 0.0))
     open_trades = list(JournalEntry.objects.filter(outcome="OPEN"))
     open_pnl = sum((float(t.pnl) for t in open_trades), 0.0)
     open_pairs = sorted({t.pair for t in open_trades})
@@ -1012,6 +1075,8 @@ def dashboard_view(request):
         "pairs": list(PAIR_SYMBOLS.keys()),
         "selected_pair": pair,
         "signal": signal,
+        "timeframes": [("5m", "5m"), ("15m", "15m"), ("1h", "1H"), ("4h", "4H"), ("1d", "1D"), ("1wk", "1W")],
+        "market_closure": market_closure,
         "enriched_styles": enriched_styles,
         "open_trades": open_trades,
         "open_pairs": open_pairs,
@@ -1214,6 +1279,10 @@ input, select, textarea { width: 100%; padding: 10px 12px; border-radius: 8px; b
 .footer { border-top: 1px solid var(--border); margin-top: 40px; padding-top: 22px; font-size: 13px; color: var(--muted); display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 18px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+.closed-banner { border: 1px solid rgba(245,158,11,.45); background: linear-gradient(135deg, #121916, #1f160e); color: #F5F5F4; border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
+.desk-lamp { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,.12); background: rgba(0,0,0,.28); font-family: monospace; font-size: 11px; margin-right: 6px; }
+.tf-chip { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); color: var(--text); text-decoration: none; font-family: monospace; font-size: 11px; font-weight: 700; }
+.tf-chip.active { background: var(--accent); color: #111; border-color: var(--accent); }
 `,
     },
     {
@@ -1347,6 +1416,30 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
       {% endif %}
       <a href="{% url 'dashboard' %}" class="btn-outline" style="padding:6px 10px;font-size:12px;">Reset</a>
     </div>
+  </div>
+
+  {% if market_closure.closed %}
+  <div class="closed-banner">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+      <div>
+        <span class="badge-wait">{{ market_closure.badge_label }}</span>
+        <span style="font-size:12px;color:#D6D3D1;margin-left:8px;">Reopens {{ market_closure.reopen_label }}</span>
+        <h2 style="margin:6px 0 4px;">{{ market_closure.title }}</h2>
+        <p style="margin:0;font-size:13px;color:#D6D3D1;">{{ market_closure.reason }}</p>
+      </div>
+    </div>
+    <div style="margin-top:12px;">
+      {% for desk in market_closure.desks %}
+      <span class="desk-lamp"><strong>{{ desk.name }}</strong> · {{ desk.status }}</span>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+    {% for iv, label in timeframes %}
+    <a href="?pair={{ selected_pair }}&amp;interval={{ iv }}" class="tf-chip {% if signal.interval == iv %}active{% endif %}">{{ label }}</a>
+    {% endfor %}
   </div>
 
   <h1>{{ signal.pair }} — {{ signal.style_label }} ({{ signal.interval|upper }})</h1>
@@ -1528,6 +1621,8 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
     files,
     syncedAt,
     syncedFeatures: [
+      'Two-way timeframe ↔ trading style sync (15m/1H→Day, 4H/1D→Swing, etc.)',
+      'Creative After Hours / Market Closed desk banner (holidays, weekends & feed pauses)',
       `${TRADING_STYLES.length} trading styles (${TRADING_STYLES.map((s) => s.shortLabel).join(' / ')}) with GO/WAIT/AVOID readiness`,
       `${ALL_PAIRS.length} currency pairs & metals synced directly from live app config`,
       'Strict 1–2% max risk cap enforced in models, forms & signals',

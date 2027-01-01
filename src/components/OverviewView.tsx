@@ -574,6 +574,7 @@ export function OverviewView({
               nowUtc={nowUtc}
               onRecordClosedPaperTrade={onRecordClosedPaperTrade}
               volLiq={volLiq}
+              onNavigate={(v) => onNavigate(v)}
             />
 
             <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2">

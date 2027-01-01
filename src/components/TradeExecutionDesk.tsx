@@ -25,6 +25,7 @@ import {
 } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import type { VolLiqAssessment } from '../lib/volatilityLiquidity';
+import { MarketClosedDeskBanner } from './MarketClosedDeskBanner';
 
 export type TradeDurationId = 'seconds' | 'minutes' | 'hours' | 'weeks' | 'months';
 
@@ -86,6 +87,8 @@ interface TradeExecutionDeskProps {
   nowUtc: Date;
   onRecordClosedPaperTrade: (result: ClosedGuardedTradeResult) => void;
   volLiq?: VolLiqAssessment | null;
+  marketClosed?: boolean;
+  onNavigate?: (view: 'charts' | 'journal' | 'calculator') => void;
 }
 
 const BROKER_OPTIONS = [
@@ -248,6 +251,8 @@ export function TradeExecutionDesk({
   nowUtc,
   onRecordClosedPaperTrade,
   volLiq,
+  marketClosed = false,
+  onNavigate,
 }: TradeExecutionDeskProps) {
   const [selectedBroker, setSelectedBroker] = useState<'Standard' | 'ECN'>('Standard');
   const [selectedDuration, setSelectedDuration] = useState<TradeDurationId>('minutes');
@@ -673,6 +678,12 @@ export function TradeExecutionDesk({
       id="execution-kill-desk"
       className="rounded-lg border border-stone-200 dark:border-white/10 bg-stone-50/75 dark:bg-black/25 p-4 sm:p-5 space-y-4"
     >
+      <MarketClosedDeskBanner
+        nowMs={tickNow}
+        liveFeedClosed={marketClosed}
+        onNavigate={onNavigate}
+      />
+
       {/* Step 1: Broker & Read-Only Feed Status */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">

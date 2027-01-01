@@ -40,6 +40,7 @@ import {
 import { assessVolatilityAndLiquidity } from '../lib/volatilityLiquidity';
 import { TradingStyleButton } from './TradingStyleButton';
 import {
+  chartIntervalToTradingStyle,
   evaluateTraderStyleStatuses,
   getTradingStyleSpec,
   loadSavedTradingStyle,
@@ -235,6 +236,16 @@ export function LiveChartsView({
     onSelectTradingStyle?.(next);
     const spec = getTradingStyleSpec(next);
     setInterval(spec.chartInterval);
+  };
+
+  const handleSelectInterval = (nextIv: ChartInterval) => {
+    setInterval(nextIv);
+    const matchedStyle = chartIntervalToTradingStyle(nextIv);
+    if (matchedStyle !== tradingStyle) {
+      setLocalStyle(matchedStyle);
+      saveTradingStyle(matchedStyle);
+      onSelectTradingStyle?.(matchedStyle);
+    }
   };
   const [chartEngine, setChartEngine] = useState<ChartEngine>(() => {
     try {
@@ -821,7 +832,7 @@ export function LiveChartsView({
             <button
               key={btn.id}
               type="button"
-              onClick={() => setInterval(btn.id)}
+              onClick={() => handleSelectInterval(btn.id)}
               className={`px-2.5 py-1 text-xs font-mono font-semibold rounded transition-colors ${
                 interval === btn.id
                   ? 'bg-stone-900 text-white dark:bg-amber-400 dark:text-stone-950'
@@ -899,7 +910,7 @@ export function LiveChartsView({
                 <select
                   aria-label="Select timeframe"
                   value={interval}
-                  onChange={(e) => setInterval(e.target.value as ChartInterval)}
+                  onChange={(e) => handleSelectInterval(e.target.value as ChartInterval)}
                   className="md:hidden px-1 py-1 text-[11px] font-mono font-semibold rounded border border-stone-300 dark:border-white/15 bg-white dark:bg-black/60 text-stone-800 dark:text-stone-100 shrink-0"
                 >
                   {TV_INTERVALS.map((btn) => (
@@ -921,7 +932,7 @@ export function LiveChartsView({
                     <button
                       key={btn.id}
                       type="button"
-                      onClick={() => setInterval(btn.id)}
+                      onClick={() => handleSelectInterval(btn.id)}
                       className={`px-2 py-0.5 text-[10px] font-mono font-semibold rounded ${
                         interval === btn.id
                           ? 'bg-stone-900 text-white dark:bg-amber-400 dark:text-stone-950'
