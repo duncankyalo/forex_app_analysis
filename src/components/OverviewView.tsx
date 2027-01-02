@@ -21,10 +21,10 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { TradeExecutionDesk, type ClosedGuardedTradeResult } from './TradeExecutionDesk';
-import { MarketModelChart } from './MarketModelChart';
+import { MarketModelChart, type ActiveDeskSignalPayload } from './MarketModelChart';
 import { MarketTape } from './MarketTape';
 import { PriceAlertsDesk } from './PriceAlertsDesk';
-import { PAIR_TRADING_WINDOWS, getPairCurrentSlotRating } from '../lib/globalFactors';
+import { getPairTradingWindow, getPairCurrentSlotRating } from '../lib/globalFactors';
 import { type VolLiqAssessment, VOL_LIQ_PLAYBOOK } from '../lib/volatilityLiquidity';
 import type { ThemeScene } from '../lib/themeScenes';
 import type {
@@ -39,18 +39,19 @@ import type {
   PaperTrade,
 } from '../types/trading';
 import {
-  ALL_PAIRS,
   FOREX_SESSIONS,
-  PAIR_SPECS,
   formatMoney,
-  formatPrice,
   isSessionOpen,
 } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import type { MultiPairDataset } from '../lib/quantEngine';
 import { MarketAssetSwitcher } from './MarketAssetSwitcher';
 import {
+  MARKET_CATEGORIES,
   findMarketInstrument,
+  formatInstrumentPrice as formatPrice,
+  getInstrumentSpec,
+  getInstrumentsByCategory,
   type MarketCategoryId,
   type MarketInstrument,
 } from '../lib/marketCatalog';
@@ -63,21 +64,6 @@ export interface CustomPaperOrder {
   brokerName: string;
   timeframeLabel: string;
 }
-
-const BROKER_OPTIONS = [
-  {
-    id: 'Standard' as const,
-    label: 'Standard Account',
-    license: '1:400',
-    spreadNote: 'Standard · $0 comm, spread-only · 1:400',
-  },
-  {
-    id: 'ECN' as const,
-    label: 'ECN / MT5 Desk',
-    license: 'MT5',
-    spreadNote: 'Tight spread · institutional feed',
-  },
-];
 
 const DURATION_OPTIONS = [
   { id: 'minutes' as const, label: 'Minutes', code: 'M15', slMult: 0.65, rr: 1.8 },
@@ -147,25 +133,102 @@ export function OverviewView({
   onSelectMarketCategory,
   onSelectMarketInstrument,
 }: OverviewViewProps) {
-  const activeBroker = BROKER_OPTIONS[0];
   const activeDuration = DURATION_OPTIONS[1];
+  const selectedInst = selectedInstrumentSymbol
+    ? findMarketInstrument(selectedInstrumentSymbol)
+    : null;
+  const activeSymbol = selectedInst?.symbol || signalPair;
+  const activeSpec = useMemo(() => getInstrumentSpec(activeSymbol), [activeSymbol]);
+  const is24x7Active = Boolean(activeSpec.is24x7);
+  const isSameCorePair = activeSymbol === signalPair;
+
+  const [deskSignalSync, setDeskSignalSync] = useState<ActiveDeskSignalPayload | null>(null);
+  const syncedDesk = deskSignalSync?.pair === activeSymbol ? deskSignalSync : null;
+  const activeModelSignal = syncedDesk?.activeSignal ?? null;
+  const headerModelSignal = syncedDesk?.signal1h ?? syncedDesk?.activeSignal ?? null;
+
+  const handleSelectInstrumentSymbol = (sym: string) => {
+    const inst = findMarketInstrument(sym);
+    if (!inst) return;
+    if (onSelectMarketInstrument) {
+      onSelectMarketInstrument(inst);
+    } else if (inst.corePair) {
+      onSelectSignalPair(inst.corePair);
+    }
+  };
+
   const ticketMetrics = useMemo(() => {
-    const spec = PAIR_SPECS[signalPair];
-    const baseSlPips = signalPair === 'XAU/USD' ? 45 : signalPair.includes('JPY') ? 24 : 18;
+    const baseEntry =
+      activeModelSignal?.entryPrice && activeModelSignal.entryPrice > 0
+        ? activeModelSignal.entryPrice
+        : isSameCorePair
+          ? signalAlert.entryPrice
+          : 0;
+    const baseSlPips =
+      activeModelSignal?.slPips && activeModelSignal.slPips > 0
+        ? activeModelSignal.slPips
+        : activeSymbol === 'XAU/USD'
+          ? 45
+          : activeSymbol.includes('JPY')
+            ? 24
+            : 18;
     const slPips = Math.max(5, Math.round(baseSlPips * activeDuration.slMult));
-    const tpPips = Math.round(slPips * activeDuration.rr);
-    const slDist = slPips * spec.pipSize;
-    const tpDist = tpPips * spec.pipSize;
-    const side = signalAlert.action === 'SELL' ? 'SELL' : 'BUY';
-    const stopLoss = Number(
-      (side === 'SELL' ? signalAlert.entryPrice + slDist : signalAlert.entryPrice - slDist).toFixed(spec.decimals),
-    );
-    const takeProfit = Number(
-      (side === 'SELL' ? signalAlert.entryPrice - tpDist : signalAlert.entryPrice + tpDist).toFixed(spec.decimals),
-    );
+    const tpPips = activeModelSignal?.tpPips
+      ? Math.max(5, Math.round(activeModelSignal.tpPips))
+      : Math.round(slPips * activeDuration.rr);
+    const slDist = slPips * activeSpec.pipSize;
+    const tpDist = tpPips * activeSpec.pipSize;
+    const side = (activeModelSignal?.action ?? signalAlert.action) === 'SELL' ? 'SELL' : 'BUY';
+    const stopLoss =
+      activeModelSignal?.stopLoss && activeModelSignal.stopLoss > 0
+        ? activeModelSignal.stopLoss
+        : baseEntry > 0
+          ? Number((side === 'SELL' ? baseEntry + slDist : baseEntry - slDist).toFixed(activeSpec.decimals))
+          : 0;
+    const takeProfit =
+      activeModelSignal?.takeProfit && activeModelSignal.takeProfit > 0
+        ? activeModelSignal.takeProfit
+        : baseEntry > 0
+          ? Number((side === 'SELL' ? baseEntry - tpDist : baseEntry + tpDist).toFixed(activeSpec.decimals))
+          : 0;
     return { slPips, tpPips, stopLoss, takeProfit };
-  }, [signalPair, activeDuration, signalAlert]);
-  const customLots = Math.max(0.01, Number((signalAlert.suggestedLots || 0.1).toFixed(2)));
+  }, [activeSymbol, activeSpec, activeDuration, activeModelSignal, isSameCorePair, signalAlert]);
+
+  const headerAction = headerModelSignal?.action ?? (isSameCorePair ? signalAlert.action : 'WAIT');
+  const headerBiasLabel = headerModelSignal
+    ? `${headerModelSignal.interval.toUpperCase()} ${activeSymbol} Bias`
+    : `${activeSymbol} Overview Bias`;
+  const headerHeadline = headerModelSignal
+    ? `${activeSymbol} · ${headerModelSignal.headline}`
+    : isSameCorePair
+      ? signalAlert.headline
+      : syncedDesk?.dataSource === 'ERROR'
+        ? `${activeSymbol} · Live feed unavailable`
+        : `Loading live ${activeSymbol} 18-model signal...`;
+  const headerReason = headerModelSignal
+    ? headerModelSignal.reason
+    : isSameCorePair
+      ? signalAlert.reason
+      : syncedDesk?.errorMessage || `Fetching real live ${activeSymbol} candles & macro drivers — no simulated prices.`;
+  const headerSourceLabel = syncedDesk?.hasLiveData
+    ? syncedDesk.marketClosed
+      ? `Real ${syncedDesk.interval} feed · Closed`
+      : is24x7Active
+        ? `Live 24/7 ${syncedDesk.interval} feed`
+        : `Live ${syncedDesk.interval} feed`
+    : isSameCorePair && !syncedDesk && signalAlert.dataSource === 'LIVE'
+      ? 'Live 1h feed'
+      : syncedDesk?.dataSource === 'ERROR'
+        ? 'Feed unavailable'
+        : 'Loading live feed...';
+  const headerSourceLive =
+    Boolean(syncedDesk?.hasLiveData && !syncedDesk.marketClosed) ||
+    (isSameCorePair && !syncedDesk && signalAlert.dataSource === 'LIVE');
+  const headerTime = syncedDesk?.updatedAt
+    ? `${syncedDesk.updatedAt} UTC`
+    : isSameCorePair
+      ? signalAlert.generatedAt
+      : `${nowUtc.toISOString().slice(11, 16)} UTC`;
 
   const utcDecimal = nowUtc.getUTCHours() + nowUtc.getUTCMinutes() / 60;
   const openSessions = FOREX_SESSIONS.filter((s) => isSessionOpen(s, utcDecimal));
@@ -284,13 +347,19 @@ export function OverviewView({
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <select
-              aria-label="Signal pair"
-              value={signalPair}
-              onChange={(e) => onSelectSignalPair(e.target.value as ForexPair)}
+              aria-label="Active trading instrument"
+              value={activeSymbol}
+              onChange={(e) => handleSelectInstrumentSymbol(e.target.value)}
               className="px-2.5 py-1.5 text-xs font-mono font-semibold rounded-md border border-stone-300 dark:border-white/15 bg-white dark:bg-black/30 text-stone-900 dark:text-stone-100"
             >
-              {ALL_PAIRS.map((p) => (
-                <option key={p} value={p}>{p}</option>
+              {MARKET_CATEGORIES.map((cat) => (
+                <optgroup key={cat.id} label={cat.title}>
+                  {getInstrumentsByCategory(cat.id).map((inst) => (
+                    <option key={inst.symbol} value={inst.symbol}>
+                      {inst.symbol} — {inst.label}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
             <button
@@ -346,7 +415,7 @@ export function OverviewView({
             <MarketAssetSwitcher
               activeCategory={marketCategory}
               onSelectCategory={onSelectMarketCategory}
-              selectedSymbol={selectedInstrumentSymbol || signalPair}
+              selectedSymbol={activeSymbol}
               onSelectInstrument={onSelectMarketInstrument}
               compact
             />
@@ -357,20 +426,20 @@ export function OverviewView({
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
               <span className="font-semibold text-amber-600 dark:text-amber-400">
-                1H Overview Bias
+                {headerBiasLabel}
               </span>
               <span aria-hidden="true">·</span>
               <span
                 className={
-                  signalAlert.dataSource === 'LIVE'
+                  headerSourceLive
                     ? 'text-emerald-600 dark:text-emerald-400 font-medium'
                     : 'text-amber-600 dark:text-amber-400 font-medium'
                 }
               >
-                {signalAlert.dataSource === 'LIVE' ? 'Live 1h feed' : 'Fallback quotes'}
+                {headerSourceLabel}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{signalAlert.generatedAt}</span>
+              <span className="font-mono tabular-nums">{headerTime}</span>
               <button
                 type="button"
                 onClick={onRefreshLiveData}
@@ -383,24 +452,24 @@ export function OverviewView({
               </button>
             </div>
             <div className="flex items-center gap-2.5">
-              {signalAlert.action === 'BUY' ? (
+              {headerAction === 'BUY' ? (
                 <TrendingUp className="w-5 h-5 text-emerald-500 shrink-0" />
-              ) : signalAlert.action === 'SELL' ? (
+              ) : headerAction === 'SELL' ? (
                 <TrendingDown className="w-5 h-5 text-rose-500 shrink-0" />
               ) : (
                 <MinusCircle className="w-5 h-5 text-amber-500 shrink-0" />
               )}
               <h2 className="text-base sm:text-lg font-semibold text-stone-900 dark:text-stone-100">
-                {signalAlert.headline}
+                {headerHeadline}
               </h2>
             </div>
             <p className="text-xs text-stone-600 dark:text-stone-400 max-w-3xl">
-              {signalAlert.reason}
+              {headerReason}
             </p>
           </div>
           {(() => {
-            const pairWin = PAIR_TRADING_WINDOWS[signalPair];
-            const slotNow = getPairCurrentSlotRating(signalPair, nowUtc.getTime());
+            const pairWin = getPairTradingWindow(activeSymbol);
+            const slotNow = getPairCurrentSlotRating(activeSymbol, nowUtc.getTime());
             const compactBest = pairWin.bestWindowEat
               .replace(/\s*EAT/gi, '')
               .replace(/:00/g, '')
@@ -430,7 +499,11 @@ export function OverviewView({
                     {slotNow.rating}
                   </span>
                   <span className="text-[10px] text-stone-500 dark:text-stone-400">
-                    {openSessions.length > 0 ? openSessions.map((s) => s.name).join('/') : 'Weekend'}
+                    {is24x7Active
+                      ? '24/7 Live'
+                      : openSessions.length > 0
+                        ? openSessions.map((s) => s.name).join('/')
+                        : 'Weekend'}
                   </span>
                 </div>
                 <div className="inline-flex items-center gap-1.5 text-[10px] whitespace-nowrap">
@@ -482,7 +555,7 @@ export function OverviewView({
           <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2">
             {volLiq && (
               <p className="text-[11px] text-stone-700 dark:text-stone-200">
-                <strong>Now ({signalPair}):</strong> {volLiq.headline}. {volLiq.reason}{' '}
+                <strong>Now ({activeSymbol}):</strong> {volLiq.headline}. {volLiq.reason}{' '}
                 <strong>Entry:</strong> {volLiq.entryAdvice} <strong>Risk:</strong> {volLiq.stopAdvice}
               </p>
             )}
@@ -570,7 +643,7 @@ export function OverviewView({
           }
         >
           <MarketModelChart
-            signalPair={signalPair}
+            signalPair={activeSymbol}
             baseCurrency={baseCurrency}
             liveDataset={liveDataset}
             paperTrades={paperTrades}
@@ -579,6 +652,7 @@ export function OverviewView({
             takeProfit={ticketMetrics.takeProfit}
             isBotRunning={isBotRunning}
             onVolLiqChange={setVolLiq}
+            onActiveSignalChange={setDeskSignalSync}
           />
         </div>
 
@@ -593,23 +667,18 @@ export function OverviewView({
             <TradeExecutionDesk
               baseCurrency={baseCurrency}
               defaultBalance={defaultBalance}
-              signalPair={signalPair}
-              onSelectPair={onSelectSignalPair}
+              signalPair={activeSymbol}
+              onSelectPair={handleSelectInstrumentSymbol}
               signalAlert={signalAlert}
+              activeModelSignal={activeModelSignal}
               horizons={horizons}
               nowUtc={nowUtc}
               onRecordClosedPaperTrade={onRecordClosedPaperTrade}
               volLiq={volLiq}
               marketClosed={
-                selectedInstrumentSymbol
-                  ? !(findMarketInstrument(selectedInstrumentSymbol)?.is24x7)
-                    ? undefined
-                    : false
-                  : undefined
+                syncedDesk ? syncedDesk.marketClosed : is24x7Active ? false : undefined
               }
-              is24x7Instrument={Boolean(
-                selectedInstrumentSymbol && findMarketInstrument(selectedInstrumentSymbol)?.is24x7,
-              )}
+              is24x7Instrument={is24x7Active}
               onNavigate={(v) => onNavigate(v)}
             />
 

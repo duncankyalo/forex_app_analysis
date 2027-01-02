@@ -1727,6 +1727,7 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
     syncedAt,
     syncedFeatures: [
       `Multi-asset MT5 terminal (${MARKET_CATEGORIES.length} category titles, ${MARKET_INSTRUMENTS.length} instruments — live only)`,
+      'Unified Trading Desk sync: selector, bias header, 18-model chart & trade ticket all update together for all 27 instruments (no stale Crypto/Forex carryover)',
       'Universal 18-model prediction, Entry Shield, Volatility/Liquidity & session windows across ALL 27 instruments (incl. 24/7 Crypto)',
       'Fullscreen & chart status bars dynamically match the active asset category (no Forex leaks on Crypto/Metals/Indices)',
       'Live feeds: Binance 24/7 BBO & klines (Crypto), Swissquote BBO (FX/Gold), Yahoo Finance (Metals/Energy, Indices, Exotics)',
@@ -1739,6 +1740,10 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
       'Live-only Forex Factory news calendar (zero fake CPI fallback)',
       'Traded currency pair persistence (open trade first)',
       'Live bar-formation countdown clock & inline Close All beside Reset',
+      'Auto-updating Field Library: 10 human-voiced trading essays, live-synced App Booklet, Proposals & USD/KES Budgets with PDF-ready HTML, Markdown & CSV downloads',
+      'Honest Live Broker Desk: multi-account switcher, live-quoted order ticket/blotter, server-side Pepperstone cTrader API bridge, KYC checklist, sandbox wallet ledger & licensing guide',
+      'Server-backed Tab Locks (scrypt + timing-safe compare, Bearer token strictly in memory) protecting Broker Desk, Settings, Journal, Algo Bot & Proposals',
+      'Animated Sign In & Registration gate with Firebase Email/Password, Google Sign-In, password strength meter, and quick visitor captcha',
     ],
   };
 }

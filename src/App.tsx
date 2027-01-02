@@ -96,6 +96,7 @@ import {
   type TradingStyleId,
 } from './lib/tradingStyles';
 import {
+  getInstrumentSpec,
   getInstrumentsByCategory,
   loadSavedInstrument,
   loadSavedMarketCategory,
@@ -117,6 +118,9 @@ const JournalView = lazy(() => import('./components/JournalView').then((m) => ({
 const SessionsNewsView = lazy(() => import('./components/SessionsNewsView').then((m) => ({ default: m.SessionsNewsView })));
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
 const DjangoBlueprintView = lazy(() => import('./components/DjangoBlueprintView').then((m) => ({ default: m.DjangoBlueprintView })));
+const LibraryView = lazy(() => import('./components/LibraryView').then((m) => ({ default: m.LibraryView })));
+const BrokerDeskView = lazy(() => import('./components/BrokerDeskView').then((m) => ({ default: m.BrokerDeskView })));
+import { TabLockGate, TabLockManagerBar, type LockableTabId } from './components/TabLockGate';
 
 const LS_KEYS = {
   theme: 'pipledger_theme',
@@ -180,15 +184,44 @@ const VIEW_LABELS: Record<AppView, string> = {
   calculator: 'Position Calc',
   journal: 'Journal',
   sessions: 'Sessions & News',
+  library: 'Field Library',
+  broker: 'Broker Desk',
   django: 'Django Code',
   settings: 'Settings',
 };
 
 function DuncansLedgerApp() {
   const { updateStatus, justUpdated, checkForUpdates } = useAppAutoUpdate();
-  // Session access token stays strictly in React memory (never localStorage/sessionStorage)
+  // Session & Tab-Lock tokens stay strictly in React memory (never localStorage/sessionStorage)
   const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [tabUnlockToken, setTabUnlockToken] = useState<string | null>(null);
+  const [lockedTabs, setLockedTabs] = useState<LockableTabId[]>(['broker', 'settings']);
+  const [tabLockNeedsSetup, setTabLockNeedsSetup] = useState<boolean>(false);
+  const [tabLockEnvConfigured, setTabLockEnvConfigured] = useState<boolean>(false);
   const [shareOpen, setShareOpen] = useState(false);
+
+  const refreshTabLockStatus = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/tab-locks/status', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        needsSetup?: boolean;
+        envConfigured?: boolean;
+        lockedTabs?: LockableTabId[];
+      };
+      setTabLockNeedsSetup(Boolean(data.needsSetup));
+      setTabLockEnvConfigured(Boolean(data.envConfigured));
+      if (Array.isArray(data.lockedTabs)) {
+        setLockedTabs(data.lockedTabs);
+      }
+    } catch {
+      // ignore network failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTabLockStatus();
+  }, [refreshTabLockStatus]);
 
   const [theme, setTheme] = useState<AppTheme>(() => {
     const saved = localStorage.getItem(LS_KEYS.theme);
@@ -951,7 +984,7 @@ function DuncansLedgerApp() {
   };
 
   const handleSendPaperToJournal = async (t: PaperTrade) => {
-    const spec = PAIR_SPECS[t.pair];
+    const spec = getInstrumentSpec(t.pair);
     const slPips = Math.abs(t.entryPrice - t.stopLoss) / spec.pipSize;
     const riskAmount = Math.max(0.01, Math.abs(t.pnl / (t.rMultiple || 1)) || slPips * 10 * t.lots);
     await handleCreateJournalEntry({
@@ -1174,6 +1207,7 @@ function DuncansLedgerApp() {
   const handleLockApp = useCallback(() => {
     setIsBotRunning(false);
     setAccessToken(null);
+    setTabUnlockToken(null);
   }, []);
 
   const handleCheckUpdatesClick = useCallback(() => {
@@ -1285,7 +1319,7 @@ function DuncansLedgerApp() {
     const label = `${result.brokerName} · ${result.durationLabel} (${result.reason})`;
     const step = {
       strategyName: label.slice(0, 80),
-      pair: result.pair,
+      pair: result.pair as ForexPair,
       direction: result.direction,
       lots: result.lots,
       entryPrice: result.entryPrice,
@@ -1357,9 +1391,13 @@ function DuncansLedgerApp() {
           scenePref={scenePref}
           activeScene={activeScene}
           onChangeScenePref={setScenePref}
-          onUnlocked={(tok) => {
+          onUnlocked={(tok, note) => {
             setAccessToken(tok);
-            notify('Welcome to Aitken Trade');
+            notify(note || 'Welcome to Aitken Trade');
+          }}
+          onPreferredCurrency={(curr) => {
+            setBaseCurrency(curr);
+            localStorage.setItem(LS_KEYS.currency, JSON.stringify(curr));
           }}
           onOpenShare={() => setShareOpen(true)}
         />
@@ -1415,6 +1453,8 @@ function DuncansLedgerApp() {
           onCheckUpdates={handleCheckUpdatesClick}
           onOpenShare={() => setShareOpen(true)}
           updateStatus={updateStatus}
+          lockedTabs={lockedTabs}
+          tabsUnlocked={Boolean(tabUnlockToken)}
         />
 
         <div className="flex-1 flex flex-col min-w-0">
@@ -1610,7 +1650,40 @@ function DuncansLedgerApp() {
               </div>
             }
           >
-            {activeView === 'bot' && activeStrategy && (
+            {tabUnlockToken &&
+              (activeView === 'broker' ||
+                activeView === 'settings' ||
+                activeView === 'journal' ||
+                activeView === 'bot' ||
+                activeView === 'library') && (
+                <TabLockManagerBar
+                  lockedTabs={lockedTabs}
+                  tabUnlockToken={tabUnlockToken}
+                  onUpdateLockedTabs={setLockedTabs}
+                  onRelock={() => {
+                    setTabUnlockToken(null);
+                    notify('Protected tabs re-locked');
+                  }}
+                  onNotify={notify}
+                />
+              )}
+
+            {activeView === 'bot' && lockedTabs.includes('bot') && !tabUnlockToken && (
+              <TabLockGate
+                tabId="bot"
+                needsSetup={tabLockNeedsSetup}
+                envConfigured={tabLockEnvConfigured}
+                onUnlocked={(tok, nextLocked) => {
+                  setTabUnlockToken(tok);
+                  setTabLockNeedsSetup(false);
+                  setLockedTabs(nextLocked);
+                  notify('Protected tabs unlocked');
+                }}
+                onStatusRefresh={() => void refreshTabLockStatus()}
+              />
+            )}
+
+            {activeView === 'bot' && (!lockedTabs.includes('bot') || Boolean(tabUnlockToken)) && activeStrategy && (
               <AlgoBotView
                 baseCurrency={baseCurrency}
                 defaultBalance={defaultBalance}
@@ -1629,7 +1702,7 @@ function DuncansLedgerApp() {
               />
             )}
 
-            {activeView === 'bot' && !activeStrategy && (
+            {activeView === 'bot' && (!lockedTabs.includes('bot') || Boolean(tabUnlockToken)) && !activeStrategy && (
               <div className="rounded-lg border border-stone-200 dark:border-white/10 bg-white dark:bg-[#0F261F] p-10 text-center space-y-4">
                 <p className="text-sm text-stone-600 dark:text-stone-300">
                   No bot strategies saved yet. Create your first rule configuration to run backtests and paper trades.
@@ -1709,7 +1782,22 @@ function DuncansLedgerApp() {
               />
             )}
 
-            {activeView === 'journal' && (
+            {activeView === 'journal' && lockedTabs.includes('journal') && !tabUnlockToken && (
+              <TabLockGate
+                tabId="journal"
+                needsSetup={tabLockNeedsSetup}
+                envConfigured={tabLockEnvConfigured}
+                onUnlocked={(tok, nextLocked) => {
+                  setTabUnlockToken(tok);
+                  setTabLockNeedsSetup(false);
+                  setLockedTabs(nextLocked);
+                  notify('Protected tabs unlocked');
+                }}
+                onStatusRefresh={() => void refreshTabLockStatus()}
+              />
+            )}
+
+            {activeView === 'journal' && (!lockedTabs.includes('journal') || Boolean(tabUnlockToken)) && (
               <JournalView
                 baseCurrency={baseCurrency}
                 entries={journalEntries}
@@ -1731,9 +1819,65 @@ function DuncansLedgerApp() {
               />
             )}
 
+            {activeView === 'library' && (
+              <LibraryView
+                liveUsdKes={liveMarket?.rates?.KES}
+                ownerName={ownerProfile.fullName}
+                lockedTabs={lockedTabs}
+                tabUnlockToken={tabUnlockToken}
+                tabLockNeedsSetup={tabLockNeedsSetup}
+                tabLockEnvConfigured={tabLockEnvConfigured}
+                onTabUnlocked={(tok, nextLocked) => {
+                  setTabUnlockToken(tok);
+                  setTabLockNeedsSetup(false);
+                  setLockedTabs(nextLocked);
+                  notify('Protected tabs unlocked');
+                }}
+                onNotify={notify}
+              />
+            )}
+
+            {activeView === 'broker' && lockedTabs.includes('broker') && !tabUnlockToken && (
+              <TabLockGate
+                tabId="broker"
+                needsSetup={tabLockNeedsSetup}
+                envConfigured={tabLockEnvConfigured}
+                onUnlocked={(tok, nextLocked) => {
+                  setTabUnlockToken(tok);
+                  setTabLockNeedsSetup(false);
+                  setLockedTabs(nextLocked);
+                  notify('Protected tabs unlocked');
+                }}
+                onStatusRefresh={() => void refreshTabLockStatus()}
+              />
+            )}
+
+            {activeView === 'broker' && (!lockedTabs.includes('broker') || Boolean(tabUnlockToken)) && (
+              <BrokerDeskView
+                liveMarket={liveMarket}
+                accessToken={accessToken}
+                onNotify={notify}
+              />
+            )}
+
             {activeView === 'django' && <DjangoBlueprintView />}
 
-            {activeView === 'settings' && (
+            {activeView === 'settings' && lockedTabs.includes('settings') && !tabUnlockToken && (
+              <TabLockGate
+                tabId="settings"
+                needsSetup={tabLockNeedsSetup}
+                envConfigured={tabLockEnvConfigured}
+                onUnlocked={(tok, nextLocked) => {
+                  setTabUnlockToken(tok);
+                  setTabLockNeedsSetup(false);
+                  setLockedTabs(nextLocked);
+                  notify('Protected tabs unlocked');
+                }}
+                onStatusRefresh={() => void refreshTabLockStatus()}
+              />
+            )}
+
+            {activeView === 'settings' && (!lockedTabs.includes('settings') || Boolean(tabUnlockToken)) && (
               <SettingsView
                 theme={theme}
                 onSelectTheme={setTheme}

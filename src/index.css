@@ -232,6 +232,14 @@
   background-image: radial-gradient(ellipse 68% 40% at 65% -6%, rgba(245, 158, 11, 0.13), transparent 70%),
     radial-gradient(ellipse 44% 36% at 15% 18%, rgba(16, 185, 129, 0.12), transparent 72%);
 }
+.page-aura-library {
+  background-image: radial-gradient(ellipse 68% 42% at 22% -6%, rgba(217, 119, 6, 0.14), transparent 70%),
+    radial-gradient(ellipse 48% 36% at 88% 12%, rgba(16, 185, 129, 0.10), transparent 72%);
+}
+.page-aura-broker {
+  background-image: radial-gradient(ellipse 68% 42% at 78% -6%, rgba(16, 185, 129, 0.15), transparent 70%),
+    radial-gradient(ellipse 46% 34% at 18% 16%, rgba(217, 119, 6, 0.12), transparent 72%);
+}
 
 [data-theme="paper"] .page-aura-overview {
   background-image: radial-gradient(ellipse 65% 40% at 15% -5%, rgba(245, 158, 11, 0.1), transparent 70%);
@@ -327,6 +335,73 @@
 /* Crisp ledger table row hover */
 .ledger-row {
   transition: background-color 0.16s ease;
+}
+
+/* Compositor-only welcome / auth animations */
+@keyframes aitkenKenBurns {
+  0% {
+    transform: scale(1.0) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: scale(1.06) translate3d(-1.2%, -0.8%, 0);
+  }
+  100% {
+    transform: scale(1.0) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes aitkenLightSweep {
+  0% {
+    transform: translate3d(-120%, 0, 0) skewX(-18deg);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.22;
+  }
+  42% {
+    opacity: 0.08;
+  }
+  100% {
+    transform: translate3d(220%, 0, 0) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes aitkenRiseIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.aitken-ken-burns {
+  animation: aitkenKenBurns 26s ease-in-out infinite;
+  will-change: transform;
+}
+
+.aitken-light-sweep {
+  animation: aitkenLightSweep 9s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.aitken-rise-in {
+  animation: aitkenRiseIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.aitken-rise-delay-1 {
+  animation-delay: 80ms;
+}
+
+.aitken-rise-delay-2 {
+  animation-delay: 160ms;
+}
+
+.aitken-rise-delay-3 {
+  animation-delay: 240ms;
 }
 
 @media (prefers-reduced-motion: reduce) {

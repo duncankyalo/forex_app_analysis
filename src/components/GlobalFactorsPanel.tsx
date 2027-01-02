@@ -7,16 +7,15 @@ import {
   Newspaper,
   RefreshCw,
 } from 'lucide-react';
-import type { ForexPair } from '../types/trading';
 import {
   type GlobalFactorsPayload,
   type PairMacroEvaluation,
-  PAIR_TRADING_WINDOWS,
+  getPairTradingWindow,
   getPairCurrentSlotRating,
 } from '../lib/globalFactors';
 
 interface GlobalFactorsPanelProps {
-  pair: ForexPair;
+  pair: string;
   data: GlobalFactorsPayload | null;
   evaluation: PairMacroEvaluation | null;
   loading: boolean;
@@ -45,7 +44,7 @@ export function GlobalFactorsPanel({
 }: GlobalFactorsPanelProps) {
   const [showHeadlines, setShowHeadlines] = useState(false);
 
-  const windowInfo = PAIR_TRADING_WINDOWS[pair];
+  const windowInfo = getPairTradingWindow(pair);
   const nowSlot = getPairCurrentSlotRating(pair, Date.now());
   const relevantCurrencies = pair === 'XAU/USD' ? ['USD', 'XAU'] : pair.split('/');
 

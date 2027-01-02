@@ -21,7 +21,7 @@ export type PaperOutcome = 'WIN' | 'LOSS' | 'BREAKEVEN';
 export type MarketSession = 'SYDNEY' | 'TOKYO' | 'LONDON' | 'NEW_YORK' | 'OVERLAP';
 export type NewsCurrency = 'USD' | 'EUR' | 'GBP' | 'JPY' | 'AUD' | 'CAD' | 'CHF';
 
-export type AppView = 'overview' | 'charts' | 'bot' | 'quant' | 'calculator' | 'journal' | 'sessions' | 'settings' | 'django';
+export type AppView = 'overview' | 'charts' | 'bot' | 'quant' | 'calculator' | 'journal' | 'sessions' | 'library' | 'broker' | 'settings' | 'django';
 export type AppTheme = 'obsidian' | 'emerald' | 'aurum' | 'plum' | 'sunset' | 'espresso' | 'paper' | 'alpine';
 
 export interface OwnerContactProfile {

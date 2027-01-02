@@ -24,8 +24,9 @@ import {
   ShieldAlert,
   TrendingUp,
 } from 'lucide-react';
-import type { AccountCurrency, ForexPair, PaperTrade } from '../types/trading';
-import { PAIR_SPECS, formatMoney, formatPrice } from '../lib/forexMath';
+import type { AccountCurrency, PaperTrade } from '../types/trading';
+import { formatMoney } from '../lib/forexMath';
+import { formatInstrumentPrice as formatPrice, getInstrumentSpec } from '../lib/marketCatalog';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import {
   type LiveScalpPayload,
@@ -35,7 +36,6 @@ import {
 import { type ScalpSignalResult, computeScalpSignal } from '../lib/scalpEngine';
 import {
   type MultiPairDataset,
-  generateQuantDataset,
   runFourierDecomposition,
   runKurtosisQualityControl,
 } from '../lib/quantEngine';
@@ -66,8 +66,20 @@ const ALL_INTERVALS: { id: ScalpInterval; label: string }[] = [
   { id: '1mo', label: '1M' },
 ];
 
+export interface ActiveDeskSignalPayload {
+  pair: string;
+  interval: ScalpInterval;
+  activeSignal: ScalpSignalResult | null;
+  signal1h: ScalpSignalResult | null;
+  marketClosed: boolean;
+  updatedAt: string;
+  hasLiveData: boolean;
+  dataSource: 'LIVE' | 'LOADING' | 'ERROR';
+  errorMessage?: string;
+}
+
 interface MarketModelChartProps {
-  signalPair: ForexPair;
+  signalPair: string;
   baseCurrency: AccountCurrency;
   liveDataset: MultiPairDataset | null;
   paperTrades: PaperTrade[];
@@ -76,6 +88,7 @@ interface MarketModelChartProps {
   takeProfit: number;
   isBotRunning: boolean;
   onVolLiqChange?: (assessment: VolLiqAssessment | null) => void;
+  onActiveSignalChange?: (payload: ActiveDeskSignalPayload) => void;
 }
 
 interface ChartRow {
@@ -166,6 +179,7 @@ export function MarketModelChart({
   takeProfit,
   isBotRunning,
   onVolLiqChange,
+  onActiveSignalChange,
 }: MarketModelChartProps) {
   const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
   const [interval, setInterval] = useState<ScalpInterval>('15m');
@@ -210,7 +224,7 @@ export function MarketModelChart({
     [signalPair, globalFactors],
   );
 
-  const loadInterval = useCallback(async (pair: ForexPair, iv: ScalpInterval, silent = false) => {
+  const loadInterval = useCallback(async (pair: string, iv: ScalpInterval, silent = false) => {
     if (!silent) setTfLoading(true);
     if (!silent) setTfError('');
     try {
@@ -302,21 +316,60 @@ export function MarketModelChart({
     tfPayloads[interval]?.pair === signalPair ? tfPayloads[interval] ?? null : null;
   const activeSignal = matrixSignals[interval] ?? null;
 
+  const spec = useMemo(() => getInstrumentSpec(signalPair), [signalPair]);
+  const isSameCorePair = signalPair === signalAlert.pair;
+  const activeMarketClosed = activePayload
+    ? Boolean(activePayload.marketClosed)
+    : spec.is24x7
+      ? false
+      : false;
+
   const volLiq = useMemo(() => {
     if (!activeSignal) return null;
     const marketClosed = Boolean(activePayload?.marketClosed);
-    const session = evaluateMarketSession(Date.now(), marketClosed);
+    const session = evaluateMarketSession(Date.now(), marketClosed, spec.is24x7);
     return assessVolatilityAndLiquidity({
       pair: signalPair,
       signal: activeSignal,
       session,
       marketClosed,
     });
-  }, [activeSignal, activePayload?.marketClosed, signalPair]);
+  }, [activeSignal, activePayload?.marketClosed, signalPair, spec.is24x7]);
 
   useEffect(() => {
     if (onVolLiqChange) onVolLiqChange(volLiq);
   }, [onVolLiqChange, volLiq]);
+
+  useEffect(() => {
+    if (!onActiveSignalChange) return;
+    const lastBarLabel = activePayload?.bars[activePayload.bars.length - 1]?.label ?? '';
+    const hasLiveData = Boolean(activePayload && activePayload.bars.length >= 25);
+    const dataSource: ActiveDeskSignalPayload['dataSource'] = hasLiveData
+      ? 'LIVE'
+      : tfError && !tfLoading
+        ? 'ERROR'
+        : 'LOADING';
+    onActiveSignalChange({
+      pair: signalPair,
+      interval,
+      activeSignal,
+      signal1h: matrixSignals['1h'] ?? null,
+      marketClosed: Boolean(activePayload?.marketClosed),
+      updatedAt: lastBarLabel,
+      hasLiveData,
+      dataSource,
+      errorMessage: tfError || undefined,
+    });
+  }, [
+    onActiveSignalChange,
+    signalPair,
+    interval,
+    activeSignal,
+    matrixSignals,
+    activePayload,
+    tfError,
+    tfLoading,
+  ]);
 
   const shieldLevels = useMemo(() => {
     if (!activeSignal) return null;
@@ -326,7 +379,7 @@ export function MarketModelChart({
       signal: activeSignal,
       matrixSignals,
       nowMs: Date.now(),
-      marketClosed: Boolean(activePayload?.marketClosed),
+      marketClosed: activeMarketClosed,
       stabilitySeconds: 60,
       requiredStabilitySeconds: 60,
       cooldownSecondsLeft: 0,
@@ -336,19 +389,31 @@ export function MarketModelChart({
       confirmStopPrice: ev.confirmStopPrice,
       breakEvenPrice: ev.breakEvenPrice,
     };
-  }, [activeSignal, signalPair, interval, matrixSignals, activePayload?.marketClosed]);
+  }, [activeSignal, signalPair, interval, matrixSignals, activeMarketClosed]);
 
-  const activeEntry = activeSignal ? activeSignal.entryPrice : signalAlert.entryPrice;
-  const activeStopLoss = activeSignal ? activeSignal.stopLoss : stopLoss;
-  const activeTakeProfit = activeSignal ? activeSignal.takeProfit : takeProfit;
+  const activeEntry = activeSignal
+    ? activeSignal.entryPrice
+    : isSameCorePair
+      ? signalAlert.entryPrice
+      : 0;
+  const activeStopLoss = activeSignal
+    ? activeSignal.stopLoss
+    : isSameCorePair
+      ? stopLoss
+      : 0;
+  const activeTakeProfit = activeSignal
+    ? activeSignal.takeProfit
+    : isSameCorePair
+      ? takeProfit
+      : 0;
 
   const chartData = useMemo(() => {
-    let allPrices: number[];
-    let allReturns: number[];
+    let allPrices: number[] = [];
+    let allReturns: number[] = [];
     let allOhlc: Array<{ o: number; h: number; l: number; c: number }> | undefined;
-    let allLabels: string[];
-    let usingLive: boolean;
-    let hasRealOhlc: boolean;
+    let allLabels: string[] = [];
+    let usingLive = false;
+    let hasRealOhlc = false;
 
     if (activePayload && activePayload.bars.length >= 25) {
       allPrices = activePayload.bars.map((b) => b.c);
@@ -360,14 +425,38 @@ export function MarketModelChart({
       }
       usingLive = true;
       hasRealOhlc = true;
-    } else {
-      usingLive = Boolean(liveDataset && liveDataset.prices[signalPair]?.length);
-      const ds = usingLive ? liveDataset! : generateQuantDataset(180, 42);
-      allPrices = ds.prices[signalPair] ?? [];
-      allReturns = ds.returns[signalPair] ?? [];
-      allOhlc = ds.ohlc?.[signalPair];
+    } else if (
+      liveDataset &&
+      (liveDataset.prices as Partial<Record<string, number[]>>)[signalPair]?.length
+    ) {
+      usingLive = true;
+      allPrices = (liveDataset.prices as Partial<Record<string, number[]>>)[signalPair] ?? [];
+      allReturns = (liveDataset.returns as Partial<Record<string, number[]>>)[signalPair] ?? [];
+      allOhlc = (
+        liveDataset.ohlc as
+          | Partial<Record<string, Array<{ o: number; h: number; l: number; c: number }>>>
+          | undefined
+      )?.[signalPair];
       hasRealOhlc = Boolean(allOhlc && allOhlc.length === allPrices.length);
-      allLabels = ds.labels ?? [];
+      allLabels = liveDataset.labels ?? [];
+    }
+
+    if (allPrices.length === 0) {
+      return {
+        usingLive: false,
+        hasRealOhlc: false,
+        fastPeriod: 5,
+        slowPeriod: 13,
+        rows: [] as ChartRow[],
+        regimeSpans: [] as Array<{ x1: string; x2: string; regime: 'BULL' | 'BEAR' | 'CHOP' }>,
+        garchLongRunBps: 0,
+        markers: [] as Array<{ id: string; label: string; price: number; direction: 'BUY' | 'SELL' }>,
+        outlierDots: [] as ChartRow[],
+        pairTrades: paperTrades.filter((t) => t.pair === signalPair).slice(0, 8),
+        domain: [0, 1] as [number, number],
+        dominantPeriod: 0,
+        outliersRemoved: 0,
+      };
     }
 
     const isHigherTf = interval === '1h' || interval === '4h' || interval === '1d' || interval === '1wk' || interval === '1mo';
@@ -401,7 +490,6 @@ export function MarketModelChart({
       };
     });
 
-    const spec = PAIR_SPECS[signalPair];
     const modelSeries = computeChartModelSeries(
       fullOhlc,
       spec.pipSize,
@@ -486,7 +574,7 @@ export function MarketModelChart({
       ...(showFourier ? [r.fourier] : []),
       ...(showBands ? [r.bbUpper, r.bbLower] : []),
     ]);
-    if (showLevels) {
+    if (showLevels && activeEntry > 0 && activeStopLoss > 0 && activeTakeProfit > 0) {
       boundsValues.push(activeEntry, activeStopLoss, activeTakeProfit);
     }
     if (showPivots && activeSignal) {
@@ -521,6 +609,7 @@ export function MarketModelChart({
     interval,
     liveDataset,
     signalPair,
+    spec.pipSize,
     paperTrades,
     activeEntry,
     activeStopLoss,
@@ -605,10 +694,14 @@ export function MarketModelChart({
   const badgeText = activePayload
     ? activePayload.marketClosed
       ? `Real ${interval} OHLC · Market closed`
-      : `Real ${interval} OHLC`
+      : spec.is24x7
+        ? `Live 24/7 ${interval} OHLC`
+        : `Real ${interval} OHLC`
     : chartData.usingLive
       ? 'Real 1h OHLC'
-      : 'Sample fallback';
+      : tfError && !tfLoading
+        ? 'Feed unavailable'
+        : `Loading live ${interval} feed...`;
 
   return (
     <div className="rounded-lg border border-stone-200 dark:border-white/10 theme-surface p-5 sm:p-6 space-y-5">
@@ -1020,7 +1113,7 @@ export function MarketModelChart({
                   />
                 </div>
                 <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate">
-                  Spot FX proxy (no centralized L2 book)
+                  {spec.is24x7 ? 'Live Binance candle OFI proxy' : 'OHLC proxy (no centralized L2 book)'}
                 </div>
               </div>
             </div>
@@ -1092,6 +1185,21 @@ export function MarketModelChart({
 
       {/* Main Composed Chart */}
       <div className="h-[340px] w-full">
+        {chartData.rows.length === 0 ? (
+          <div className="h-full w-full flex flex-col items-center justify-center rounded-md border border-dashed border-stone-300 dark:border-white/15 bg-stone-50/60 dark:bg-black/20 text-xs font-mono text-stone-500 dark:text-stone-400 gap-2 px-4 text-center">
+            {tfError && !tfLoading ? (
+              <>
+                <AlertTriangle className="w-5 h-5 text-rose-500" />
+                <span className="text-rose-600 dark:text-rose-400">{tfError}</span>
+              </>
+            ) : (
+              <>
+                <RefreshCw className="w-5 h-5 text-emerald-500 animate-spin" />
+                <span>Loading live {signalPair} ({interval}) candles — no simulated fallback...</span>
+              </>
+            )}
+          </div>
+        ) : (
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart data={chartData.rows} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
             <defs>
@@ -1204,7 +1312,7 @@ export function MarketModelChart({
               </>
             )}
 
-            {showLevels && (
+            {showLevels && activeEntry > 0 && activeStopLoss > 0 && activeTakeProfit > 0 && (
               <>
                 <ReferenceLine
                   y={activeTakeProfit}
@@ -1371,6 +1479,7 @@ export function MarketModelChart({
               ))}
           </ComposedChart>
         </ResponsiveContainer>
+        )}
       </div>
 
       {/* Synchronized Model Sub-Charts (MACD+RSI, HMM Regimes, GARCH Vol, OFI Pressure) */}
@@ -1487,38 +1596,71 @@ export function MarketModelChart({
         </div>
       </div>
 
-      {/* Unified 10-Model Hourly Quant Consensus Strip */}
+      {/* Unified Multi-Model Consensus Strip (live for active instrument) */}
       <div className="pt-3 border-t border-stone-200 dark:border-white/10 space-y-2">
         <div className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
-          Unified 10-Model Hourly Consensus (ML · Fourier · Taylor · VAR · Kurtosis · Bayesian + GBDT · HMM · GARCH · OFI)
+          {activeSignal
+            ? `Unified ${activeSignal.rules.length}-Model ${signalPair} (${interval.toUpperCase()}) Consensus`
+            : isSameCorePair
+              ? 'Unified 10-Model Hourly Consensus (ML · Fourier · Taylor · VAR · Kurtosis · Bayesian + GBDT · HMM · GARCH · OFI)'
+              : `Waiting for live ${signalPair} model consensus...`}
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-          {signalAlert.votes.map((v) => (
-            <div
-              key={v.model}
-              className="py-1.5 px-2 border-b border-stone-200 dark:border-white/10 text-[11px]"
-            >
-              <div className="flex items-center justify-between gap-1">
-                <span className="font-semibold text-stone-700 dark:text-stone-200 truncate">
-                  {v.model}
-                </span>
-                <span
-                  className={`font-mono font-bold text-[10px] ${
-                    v.vote === 'BUY'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : v.vote === 'SELL'
-                        ? 'text-rose-600 dark:text-rose-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                  }`}
+          {activeSignal
+            ? activeSignal.rules.map((r) => (
+                <div
+                  key={r.id}
+                  className="py-1.5 px-2 border-b border-stone-200 dark:border-white/10 text-[11px]"
                 >
-                  {v.vote}
-                </span>
-              </div>
-              <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
-                {v.detail}
-              </div>
-            </div>
-          ))}
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-semibold text-stone-700 dark:text-stone-200 truncate">
+                      {r.label}
+                    </span>
+                    <span
+                      className={`font-mono font-bold text-[10px] ${
+                        r.vote === 'BUY'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : r.vote === 'SELL'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {r.vote}
+                    </span>
+                  </div>
+                  <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
+                    {r.detail}
+                  </div>
+                </div>
+              ))
+            : isSameCorePair
+              ? signalAlert.votes.map((v) => (
+                  <div
+                    key={v.model}
+                    className="py-1.5 px-2 border-b border-stone-200 dark:border-white/10 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-semibold text-stone-700 dark:text-stone-200 truncate">
+                        {v.model}
+                      </span>
+                      <span
+                        className={`font-mono font-bold text-[10px] ${
+                          v.vote === 'BUY'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : v.vote === 'SELL'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {v.vote}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-stone-500 dark:text-stone-400 truncate mt-0.5">
+                      {v.detail}
+                    </div>
+                  </div>
+                ))
+              : null}
         </div>
       </div>
 

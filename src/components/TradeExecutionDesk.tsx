@@ -15,15 +15,12 @@ import {
 import type {
   AccountCurrency,
   Direction,
-  ForexPair,
   HorizonAllocation,
 } from '../types/trading';
-import {
-  PAIR_SPECS,
-  formatMoney,
-  formatPrice,
-} from '../lib/forexMath';
+import { formatMoney } from '../lib/forexMath';
+import { formatInstrumentPrice as formatPrice, getInstrumentSpec } from '../lib/marketCatalog';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
+import type { ScalpSignalResult } from '../lib/scalpEngine';
 import type { VolLiqAssessment } from '../lib/volatilityLiquidity';
 import { MarketClosedDeskBanner } from './MarketClosedDeskBanner';
 
@@ -31,7 +28,7 @@ export type TradeDurationId = 'seconds' | 'minutes' | 'hours' | 'weeks' | 'month
 
 export interface ActiveGuardedTrade {
   id: string;
-  pair: ForexPair;
+  pair: string;
   direction: Direction;
   brokerName: string;
   durationId: TradeDurationId;
@@ -50,7 +47,7 @@ export interface ActiveGuardedTrade {
 }
 
 export interface ClosedGuardedTradeResult {
-  pair: ForexPair;
+  pair: string;
   direction: Direction;
   brokerName: string;
   durationLabel: string;
@@ -80,9 +77,10 @@ interface BrokerStatusPayload {
 interface TradeExecutionDeskProps {
   baseCurrency: AccountCurrency;
   defaultBalance: number;
-  signalPair: ForexPair;
-  onSelectPair?: (pair: ForexPair) => void;
+  signalPair: string;
+  onSelectPair?: (pair: string) => void;
   signalAlert: CombinedSignalAlert;
+  activeModelSignal?: ScalpSignalResult | null;
   horizons: HorizonAllocation[];
   nowUtc: Date;
   onRecordClosedPaperTrade: (result: ClosedGuardedTradeResult) => void;
@@ -221,20 +219,20 @@ function formatRemaining(msLeft: number): string {
   return `${d}d ${h}h`;
 }
 
-function pipValuePerStandardLot(pair: ForexPair, spotPrice?: number): number {
-  const spec = PAIR_SPECS[pair];
-  const px = spotPrice && spotPrice > 0 ? spotPrice : spec.referencePrice;
+function pipValuePerStandardLot(pair: string, spotPrice?: number): number {
+  const spec = getInstrumentSpec(pair);
+  const px = spotPrice && spotPrice > 0 ? spotPrice : 1;
   if (spec.quote === 'USD') {
-    return spec.pipSize * spec.contractSize; // $10/pip for majors & XAU/USD (0.1 * 100 = $10)
+    return spec.pipSize * spec.contractSize;
   }
   if (spec.quote === 'JPY') {
-    return (spec.pipSize * spec.contractSize) / Math.max(1, px); // live USD/JPY conversion
+    return (spec.pipSize * spec.contractSize) / Math.max(1, px);
   }
   return (spec.pipSize * spec.contractSize) / Math.max(0.1, px);
 }
 
-function requiredMarginUsd(pair: ForexPair, lots: number, price: number, leverage = 400): number {
-  const spec = PAIR_SPECS[pair];
+function requiredMarginUsd(pair: string, lots: number, price: number, leverage = 400): number {
+  const spec = getInstrumentSpec(pair);
   const lev = Math.max(1, leverage);
   if (spec.base === 'USD') {
     return (lots * spec.contractSize) / lev;
@@ -248,6 +246,7 @@ export function TradeExecutionDesk({
   signalPair,
   onSelectPair,
   signalAlert,
+  activeModelSignal,
   horizons,
   nowUtc,
   onRecordClosedPaperTrade,
@@ -256,15 +255,39 @@ export function TradeExecutionDesk({
   is24x7Instrument = false,
   onNavigate,
 }: TradeExecutionDeskProps) {
+  const activeSpec = useMemo(() => getInstrumentSpec(signalPair), [signalPair]);
+  const isSameCorePair = signalPair === signalAlert.pair;
+  const effectiveEntryPrice =
+    activeModelSignal && activeModelSignal.entryPrice > 0
+      ? activeModelSignal.entryPrice
+      : isSameCorePair
+        ? signalAlert.entryPrice
+        : 0;
+  const effectiveAction = activeModelSignal
+    ? activeModelSignal.action
+    : isSameCorePair
+      ? signalAlert.action
+      : 'WAIT';
+  const effectiveBuyVotes = activeModelSignal
+    ? activeModelSignal.buyVotes
+    : isSameCorePair
+      ? signalAlert.buyVotes
+      : 0;
+  const effectiveSellVotes = activeModelSignal
+    ? activeModelSignal.sellVotes
+    : isSameCorePair
+      ? signalAlert.sellVotes
+      : 0;
+
   const [selectedBroker, setSelectedBroker] = useState<'Standard' | 'ECN'>('Standard');
   const [selectedDuration, setSelectedDuration] = useState<TradeDurationId>('minutes');
   const [selectedSeconds, setSelectedSeconds] = useState<number>(15 * 60);
-  const [orderSide, setOrderSide] = useState<Direction>(signalAlert.action === 'SELL' ? 'SELL' : 'BUY');
+  const [orderSide, setOrderSide] = useState<Direction>(effectiveAction === 'SELL' ? 'SELL' : 'BUY');
   const [orderType, setOrderType] = useState<'market' | 'pending'>('market');
   const [pendingPrice, setPendingPrice] = useState<string>('');
   const [goodTill, setGoodTill] = useState<string>('GTC (Good till cancelled)');
   const [accountLeverage, setAccountLeverage] = useState<number>(400);
-  const [liveSpreadPips, setLiveSpreadPips] = useState<number>(PAIR_SPECS[signalPair].typicalSpreadPips);
+  const [liveSpreadPips, setLiveSpreadPips] = useState<number>(activeSpec.typicalSpreadPips);
   const [levelMode, setLevelMode] = useState<'pips' | 'price' | 'amount'>('pips');
   const [customSlPips, setCustomSlPips] = useState<number | null>(null);
   const [customTpPips, setCustomTpPips] = useState<number | null>(null);
@@ -328,25 +351,26 @@ export function TradeExecutionDesk({
         : Math.max(0.01, (signalAlert.suggestedLots || 0.1) * scale);
     if (Date.now() < screenshotHoldUntilRef.current) return;
     setCustomLots(Number(Math.max(0.01, nextLot).toFixed(2)));
-    setLiveSpreadPips(PAIR_SPECS[signalPair].typicalSpreadPips);
+    setLiveSpreadPips(activeSpec.typicalSpreadPips);
     setCustomSlPips(null);
     setCustomTpPips(null);
     setPendingPrice('');
-  }, [signalPair, selectedDuration, signalAlert.suggestedLots, horizons]);
+  }, [signalPair, activeSpec.typicalSpreadPips, selectedDuration, signalAlert.suggestedLots, horizons]);
 
   useEffect(() => {
     if (Date.now() < screenshotHoldUntilRef.current) return;
-    if (signalAlert.action === 'BUY' || signalAlert.action === 'SELL') {
-      setOrderSide(signalAlert.action);
+    if (effectiveAction === 'BUY' || effectiveAction === 'SELL') {
+      setOrderSide(effectiveAction);
     }
-  }, [signalAlert.action, signalPair]);
+  }, [effectiveAction, signalPair]);
 
   const ticketMetrics = useMemo(() => {
-    const spec = PAIR_SPECS[signalPair];
+    const spec = activeSpec;
     const safeSpread = Math.max(0, Number.isFinite(liveSpreadPips) ? liveSpreadPips : spec.typicalSpreadPips);
     const halfSpreadPrice = (safeSpread * spec.pipSize) / 2;
-    const bidPrice = Number((signalAlert.entryPrice - halfSpreadPrice).toFixed(spec.decimals));
-    const askPrice = Number((signalAlert.entryPrice + halfSpreadPrice).toFixed(spec.decimals));
+    const hasQuote = effectiveEntryPrice > 0;
+    const bidPrice = hasQuote ? Number((effectiveEntryPrice - halfSpreadPrice).toFixed(spec.decimals)) : 0;
+    const askPrice = hasQuote ? Number((effectiveEntryPrice + halfSpreadPrice).toFixed(spec.decimals)) : 0;
     const marketEntry = orderSide === 'BUY' ? askPrice : bidPrice;
     const parsedPending = Number(pendingPrice);
     const entryPrice =
@@ -354,34 +378,53 @@ export function TradeExecutionDesk({
         ? Number(parsedPending.toFixed(spec.decimals))
         : marketEntry;
 
-    const baseSlPips = signalPair === 'XAU/USD' ? 45 : signalPair.includes('JPY') ? 24 : 18;
-    const defaultSlPips = Math.max(3, Math.round(baseSlPips * activeDuration.slMult));
-    const defaultTpPips = Math.max(5, Math.round(defaultSlPips * activeDuration.rr));
+    const baseSlPips =
+      activeModelSignal && activeModelSignal.slPips > 0
+        ? activeModelSignal.slPips
+        : signalPair === 'XAU/USD'
+          ? 45
+          : spec.category === 'crypto'
+            ? 120
+            : spec.category === 'indices'
+              ? 35
+              : signalPair.includes('JPY')
+                ? 24
+                : 18;
+    const defaultSlPips = activeModelSignal
+      ? Math.max(1, Math.round(activeModelSignal.slPips * 10) / 10)
+      : Math.max(3, Math.round(baseSlPips * activeDuration.slMult));
+    const defaultTpPips = activeModelSignal
+      ? Math.max(1, Math.round(activeModelSignal.tpPips * 10) / 10)
+      : Math.max(5, Math.round(defaultSlPips * activeDuration.rr));
     const slPips = Number(Math.max(1, customSlPips ?? defaultSlPips).toFixed(1));
     const tpPips = Number(Math.max(1, customTpPips ?? defaultTpPips).toFixed(1));
     const slDist = slPips * spec.pipSize;
     const tpDist = tpPips * spec.pipSize;
-    const stopLoss = Number(
-      (orderSide === 'SELL' ? entryPrice + slDist : entryPrice - slDist).toFixed(spec.decimals),
-    );
-    const takeProfit = Number(
-      (orderSide === 'SELL' ? entryPrice - tpDist : entryPrice + tpDist).toFixed(spec.decimals),
-    );
+    const stopLoss =
+      entryPrice > 0
+        ? Number((orderSide === 'SELL' ? entryPrice + slDist : entryPrice - slDist).toFixed(spec.decimals))
+        : 0;
+    const takeProfit =
+      entryPrice > 0
+        ? Number((orderSide === 'SELL' ? entryPrice - tpDist : entryPrice + tpDist).toFixed(spec.decimals))
+        : 0;
     const maxLossCap = Number(Math.max(1, defaultBalance * (maxLossPct / 100)).toFixed(2));
-    const pipValPerLot = pipValuePerStandardLot(signalPair, entryPrice);
+    const pipValPerLot = pipValuePerStandardLot(signalPair, entryPrice > 0 ? entryPrice : undefined);
     const pipVal = pipValPerLot * customLots;
     const slDollarRisk = Number((slPips * pipVal).toFixed(2));
     const tpDollarReward = Number((tpPips * pipVal).toFixed(2));
     const spreadDollarCost = Number((safeSpread * pipVal).toFixed(2));
     const rrRatio = slPips > 0 ? tpPips / slPips : 0;
     const estRiskPct = defaultBalance > 0 ? (slDollarRisk / defaultBalance) * 100 : 0;
-    const requiredMargin = Number(
-      requiredMarginUsd(signalPair, customLots, entryPrice, accountLeverage).toFixed(2),
-    );
+    const requiredMargin =
+      entryPrice > 0
+        ? Number(requiredMarginUsd(signalPair, customLots, entryPrice, accountLeverage).toFixed(2))
+        : 0;
     const insufficientMargin = requiredMargin > defaultBalance;
     const maxSliderLots = Number(Math.max(0.5, (signalAlert.suggestedLots || 0.1) * 3.5, customLots + 0.1).toFixed(2));
 
     return {
+      hasQuote: entryPrice > 0,
       bidPrice,
       askPrice,
       entryPrice,
@@ -404,11 +447,14 @@ export function TradeExecutionDesk({
     };
   }, [
     signalPair,
+    activeSpec,
     activeDuration,
+    activeModelSignal,
+    effectiveEntryPrice,
     orderSide,
     orderType,
     pendingPrice,
-    signalAlert,
+    signalAlert.suggestedLots,
     customLots,
     customSlPips,
     customTpPips,
@@ -439,10 +485,10 @@ export function TradeExecutionDesk({
 
         // Compute ONE synchronized simulated market price per pair per tick
         // so trades on the same pair always share the exact same live quote.
-        const nextPriceByPair = new Map<ForexPair, number>();
+        const nextPriceByPair = new Map<string, number>();
         for (const t of prev) {
           if (nextPriceByPair.has(t.pair)) continue;
-          const spec = PAIR_SPECS[t.pair];
+          const spec = getInstrumentSpec(t.pair);
           const hasFastWindow = prev.some((o) => o.pair === t.pair && o.durationId === 'seconds');
           const driftPips = (Math.random() - 0.505) * (hasFastWindow ? 1.8 : 1.1);
           const next = Number(
@@ -452,7 +498,7 @@ export function TradeExecutionDesk({
         }
 
         for (const t of prev) {
-          const spec = PAIR_SPECS[t.pair];
+          const spec = getInstrumentSpec(t.pair);
           const nextPrice = nextPriceByPair.get(t.pair) ?? t.currentPrice;
           const pipVal = pipValuePerStandardLot(t.pair, nextPrice) * t.lots;
           const spreadPenalty = spec.typicalSpreadPips * pipVal;
@@ -548,9 +594,13 @@ export function TradeExecutionDesk({
 
   const handleOpenGuardedTrade = (side: Direction) => {
     const now = Date.now();
-    const spec = PAIR_SPECS[signalPair];
+    const spec = getInstrumentSpec(signalPair);
     const existingSamePair = openTrades.find((t) => t.pair === signalPair);
     const entryPrice = existingSamePair ? existingSamePair.currentPrice : ticketMetrics.entryPrice;
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      flashNotice(`Waiting for a live ${signalPair} price before logging a setup.`);
+      return;
+    }
     const slDist = ticketMetrics.slPips * spec.pipSize;
     const tpDist = ticketMetrics.tpPips * spec.pipSize;
     const stopLoss = Number(
@@ -594,8 +644,8 @@ export function TradeExecutionDesk({
   const handleKillSingle = (id: string) => {
     const found = openTrades.find((t) => t.id === id);
     if (!found) return;
-    const pipVal = pipValuePerStandardLot(found.pair) * found.lots;
-    const spec = PAIR_SPECS[found.pair];
+    const pipVal = pipValuePerStandardLot(found.pair, found.currentPrice) * found.lots;
+    const spec = getInstrumentSpec(found.pair);
     const initialRisk = Math.max(
       1,
       Math.abs((found.entryPrice - found.stopLoss) / spec.pipSize) * pipVal,
@@ -622,8 +672,8 @@ export function TradeExecutionDesk({
     if (openTrades.length === 0) return;
     const count = openTrades.length;
     openTrades.forEach((found) => {
-      const pipVal = pipValuePerStandardLot(found.pair) * found.lots;
-      const spec = PAIR_SPECS[found.pair];
+      const pipVal = pipValuePerStandardLot(found.pair, found.currentPrice) * found.lots;
+      const spec = getInstrumentSpec(found.pair);
       const initialRisk = Math.max(
         1,
         Math.abs((found.entryPrice - found.stopLoss) / spec.pipSize) * pipVal,
@@ -842,8 +892,8 @@ export function TradeExecutionDesk({
             <div className="flex items-center gap-2 text-[11px]">
               <input
                 type="number"
-                step={PAIR_SPECS[signalPair].pipSize}
-                placeholder={String(ticketMetrics.entryPrice)}
+                step={activeSpec.pipSize}
+                placeholder={ticketMetrics.entryPrice > 0 ? String(ticketMetrics.entryPrice) : 'Price'}
                 value={pendingPrice}
                 onChange={(e) => setPendingPrice(e.target.value)}
                 aria-label="Pending entry trigger price"
@@ -1036,14 +1086,17 @@ export function TradeExecutionDesk({
           <div className="pt-1">
             <button
               type="button"
+              disabled={!ticketMetrics.hasQuote}
               onClick={() => handleOpenGuardedTrade(orderSide)}
-              className={`w-full py-2.5 px-4 rounded-md text-white text-xs font-semibold transition-colors whitespace-nowrap ${
+              className={`w-full py-2.5 px-4 rounded-md text-white text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed ${
                 orderSide === 'BUY'
                   ? 'bg-emerald-600 hover:bg-emerald-500'
                   : 'bg-rose-600 hover:bg-rose-500'
               }`}
             >
-              Log {orderSide} Setup · {customLots.toFixed(2)} lots ({chosenStepLabel})
+              {ticketMetrics.hasQuote
+                ? `Log ${orderSide} ${signalPair} · ${customLots.toFixed(2)} lots (${chosenStepLabel})`
+                : `Waiting for live ${signalPair} quote...`}
             </button>
           </div>
         </div>
@@ -1157,13 +1210,13 @@ export function TradeExecutionDesk({
             {levelMode === 'price' && (
               <input
                 type="number"
-                step={PAIR_SPECS[signalPair].pipSize}
+                step={activeSpec.pipSize}
                 aria-label="Stop loss price"
                 value={ticketMetrics.stopLoss}
                 onChange={(e) => {
                   const val = Number(e.target.value);
                   if (!Number.isFinite(val) || val <= 0) return;
-                  const distPips = Math.abs(ticketMetrics.entryPrice - val) / PAIR_SPECS[signalPair].pipSize;
+                  const distPips = Math.abs(ticketMetrics.entryPrice - val) / activeSpec.pipSize;
                   setCustomSlPips(Math.max(1, Number(distPips.toFixed(1))));
                 }}
                 className="w-full px-2 py-1.5 rounded border border-rose-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
@@ -1212,13 +1265,13 @@ export function TradeExecutionDesk({
             {levelMode === 'price' && (
               <input
                 type="number"
-                step={PAIR_SPECS[signalPair].pipSize}
+                step={activeSpec.pipSize}
                 aria-label="Take profit price"
                 value={ticketMetrics.takeProfit}
                 onChange={(e) => {
                   const val = Number(e.target.value);
                   if (!Number.isFinite(val) || val <= 0) return;
-                  const distPips = Math.abs(val - ticketMetrics.entryPrice) / PAIR_SPECS[signalPair].pipSize;
+                  const distPips = Math.abs(val - ticketMetrics.entryPrice) / activeSpec.pipSize;
                   setCustomTpPips(Math.max(1, Number(distPips.toFixed(1))));
                 }}
                 className="w-full px-2 py-1.5 rounded border border-emerald-500/30 bg-white dark:bg-black/40 font-mono text-stone-900 dark:text-stone-100"
@@ -1258,7 +1311,7 @@ export function TradeExecutionDesk({
         <div>
           <div className="text-stone-500">Entry ({orderType === 'pending' ? 'Stop/Limit' : 'Market'})</div>
           <div className="font-mono tabular-nums text-stone-800 dark:text-stone-200 mt-0.5">
-            {formatPrice(ticketMetrics.entryPrice, signalAlert.pair)}
+            {formatPrice(ticketMetrics.entryPrice, signalPair)}
           </div>
         </div>
         <div>
@@ -1276,7 +1329,7 @@ export function TradeExecutionDesk({
         <div>
           <div className="text-stone-500">Model Votes</div>
           <div className="font-mono tabular-nums text-stone-800 dark:text-stone-200 mt-0.5">
-            {signalAlert.buyVotes}B / {signalAlert.sellVotes}S
+            {effectiveBuyVotes}B / {effectiveSellVotes}S
           </div>
         </div>
         <div>

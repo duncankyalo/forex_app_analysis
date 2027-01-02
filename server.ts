@@ -11,6 +11,7 @@ import {
   buildDjangoBlueprint,
 } from './server/djangoBlueprint.ts';
 import { findMarketInstrument } from './src/lib/marketCatalog.ts';
+import { buildKnowledgeLibrary } from './src/lib/knowledgeLibrary.ts';
 import {
   closePepperstonePosition,
   fetchPepperstoneAccount,
@@ -2564,6 +2565,225 @@ app.get('/api/django-vault/files', (req, res) => {
     return;
   }
   res.json(buildDjangoBlueprint());
+});
+
+// ---------------------------------------------------------------------------
+// Firebase Auth ID Token -> Server Session Bridge (verifies with Google Identity Toolkit)
+// ---------------------------------------------------------------------------
+let cachedFirebaseApiKey: string | null = null;
+function getFirebaseWebApiKey(): string {
+  if (cachedFirebaseApiKey !== null) return cachedFirebaseApiKey;
+  try {
+    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: unknown };
+    cachedFirebaseApiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+  } catch {
+    cachedFirebaseApiKey = '';
+  }
+  return cachedFirebaseApiKey;
+}
+
+app.post('/api/access/verify-firebase-session', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!recordRateHit(accessRateBuckets, ip, 5 * 60_000, 25)) {
+    res.status(429).json({ error: 'Too many sign-in verification attempts. Wait a moment.' });
+    return;
+  }
+  const { idToken } = (req.body || {}) as { idToken?: unknown };
+  const tokenStr = typeof idToken === 'string' ? idToken.trim() : '';
+  if (!tokenStr || tokenStr.length < 40 || tokenStr.length > 4096) {
+    res.status(400).json({ error: 'Missing or invalid authentication token.' });
+    return;
+  }
+  const apiKey = getFirebaseWebApiKey();
+  if (!apiKey) {
+    res.status(503).json({ error: 'Authentication verification is unavailable on this server.' });
+    return;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const verifyResp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: tokenStr }),
+        signal: controller.signal,
+      },
+    );
+    clearTimeout(timer);
+    if (!verifyResp.ok) {
+      res.status(401).json({ error: 'Authentication token could not be verified.' });
+      return;
+    }
+    const data = (await verifyResp.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean; displayName?: string }>;
+    };
+    const verifiedUser = data.users?.[0];
+    if (!verifiedUser?.localId) {
+      res.status(401).json({ error: 'No matching account found for this sign-in token.' });
+      return;
+    }
+    const sessionToken = signPayload({
+      scope: 'ledger_access',
+      uid: verifiedUser.localId,
+      exp: Date.now() + 12 * 3600_000,
+    });
+    res.json({
+      ok: true,
+      token: sessionToken,
+      uid: verifiedUser.localId,
+      email: verifiedUser.email || '',
+      emailVerified: Boolean(verifiedUser.emailVerified),
+    });
+  } catch {
+    res.status(502).json({ error: 'Could not reach authentication verifier. Try again.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Server-Backed Sensitive Tab Locks (scrypt + timing-safe compare, Bearer in memory)
+// ---------------------------------------------------------------------------
+const LOCKABLE_TAB_IDS = ['broker', 'journal', 'bot', 'settings', 'proposals'] as const;
+type LockableTabId = (typeof LOCKABLE_TAB_IDS)[number];
+
+const tabLockRateBuckets = new Map<string, number[]>();
+let claimedTabLockRecord: { salt: string; hashHex: string } | null = null;
+let lockedTabSet: LockableTabId[] = ['broker', 'settings'];
+
+function isTabLockCodeConfigured(): boolean {
+  return Boolean((process.env.TAB_LOCK_CODE || '').trim()) || claimedTabLockRecord !== null;
+}
+
+async function verifyTabLockCodeAsync(submitted: string): Promise<boolean> {
+  const envCode = (process.env.TAB_LOCK_CODE || '').trim();
+  if (envCode) {
+    const a = crypto.createHash('sha256').update(submitted).digest();
+    const b = crypto.createHash('sha256').update(envCode).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  if (!claimedTabLockRecord) return false;
+  const candidate = await scryptHashHexAsync(submitted, claimedTabLockRecord.salt);
+  return safeEqualHex(candidate, claimedTabLockRecord.hashHex);
+}
+
+function verifyTabUnlockBearer(authHeader: string): boolean {
+  if (!authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  const parsed = verifySignedPayload<{ scope: string; exp: number }>(token);
+  return Boolean(parsed && parsed.scope === 'tab_unlock' && parsed.exp > Date.now());
+}
+
+app.get('/api/tab-locks/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const envConfigured = Boolean((process.env.TAB_LOCK_CODE || '').trim());
+  const configured = isTabLockCodeConfigured();
+  res.json({
+    configured,
+    envConfigured,
+    needsSetup: !configured,
+    lockedTabs: lockedTabSet,
+    availableTabs: LOCKABLE_TAB_IDS,
+  });
+});
+
+app.post('/api/tab-locks/setup', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!recordRateHit(tabLockRateBuckets, ip, 5 * 60_000, 8)) {
+    res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+    return;
+  }
+  if (isTabLockCodeConfigured()) {
+    const envConfigured = Boolean((process.env.TAB_LOCK_CODE || '').trim());
+    res.status(409).json({
+      error: 'Tab lock code is already set. Enter your existing code to unlock.',
+      needsSetup: false,
+      envConfigured,
+    });
+    return;
+  }
+  const { code } = (req.body || {}) as { code?: unknown };
+  const clean = typeof code === 'string' ? code.trim() : '';
+  if (clean.length < 4 || clean.length > 64) {
+    res.status(400).json({ error: 'Lock code must be between 4 and 64 characters.' });
+    return;
+  }
+  try {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hashHex = await scryptHashHexAsync(clean, salt);
+    claimedTabLockRecord = { salt, hashHex };
+    const token = signPayload({ scope: 'tab_unlock', exp: Date.now() + 4 * 3600_000 });
+    res.json({ ok: true, token, lockedTabs: lockedTabSet });
+  } catch {
+    res.status(500).json({ error: 'Could not store lock code. Please retry.' });
+  }
+});
+
+app.post('/api/tab-locks/verify', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!recordRateHit(tabLockRateBuckets, ip, 5 * 60_000, 8)) {
+    res.status(429).json({ error: 'Too many unlock attempts. Please wait a few minutes.' });
+    return;
+  }
+  if (!isTabLockCodeConfigured()) {
+    res.status(409).json({ error: 'Tab lock code is not set yet.', needsSetup: true });
+    return;
+  }
+  const { code } = (req.body || {}) as { code?: unknown };
+  const clean = typeof code === 'string' ? code.trim() : '';
+  if (!clean) {
+    res.status(400).json({ error: 'Enter your tab lock code.' });
+    return;
+  }
+  try {
+    const ok = await verifyTabLockCodeAsync(clean);
+    if (!ok) {
+      res.status(401).json({ error: 'Incorrect tab lock code.' });
+      return;
+    }
+    const token = signPayload({ scope: 'tab_unlock', exp: Date.now() + 4 * 3600_000 });
+    res.json({ ok: true, token, lockedTabs: lockedTabSet });
+  } catch {
+    res.status(500).json({ error: 'Verification error. Please retry.' });
+  }
+});
+
+app.post('/api/tab-locks/config', (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!recordRateHit(tabLockRateBuckets, ip, 5 * 60_000, 20)) {
+    res.status(429).json({ error: 'Too many configuration requests. Wait a moment.' });
+    return;
+  }
+  if (!verifyTabUnlockBearer(req.headers.authorization || '')) {
+    res.status(401).json({ error: 'Unlock sensitive tabs first to update lock settings.' });
+    return;
+  }
+  const { lockedTabs } = (req.body || {}) as { lockedTabs?: unknown };
+  if (!Array.isArray(lockedTabs)) {
+    res.status(400).json({ error: 'lockedTabs must be an array.' });
+    return;
+  }
+  const validSet = new Set<string>(LOCKABLE_TAB_IDS);
+  const next = Array.from(
+    new Set(
+      lockedTabs
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim().toLowerCase())
+        .filter((item) => validSet.has(item)),
+    ),
+  ) as LockableTabId[];
+  lockedTabSet = next;
+  res.json({ ok: true, lockedTabs: lockedTabSet });
+});
+
+app.get('/api/library/snapshot', (_req, res) => {
+  const lib = buildKnowledgeLibrary();
+  res.json({
+    editionLabel: lib.editionLabel,
+    syncedAtIso: lib.syncedAtIso,
+    liveCounts: lib.liveCounts,
+  });
 });
 
 // ---------------------------------------------------------------------------

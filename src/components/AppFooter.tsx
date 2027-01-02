@@ -272,6 +272,20 @@ export const AppFooter = memo(function AppFooter({
                   </button>
                   <button
                     type="button"
+                    onClick={() => onNavigate('library')}
+                    className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
+                  >
+                    Field Library
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('broker')}
+                    className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
+                  >
+                    Broker Desk
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => onNavigate('settings')}
                     className="text-left text-stone-600 dark:text-stone-400 hover:text-amber-600 dark:hover:text-amber-300 transition-colors"
                   >

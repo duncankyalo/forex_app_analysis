@@ -9,6 +9,8 @@ import {
   Clock,
   Settings,
   Code2,
+  Landmark,
+  Library,
   Lock,
   RefreshCw,
   Share2,
@@ -30,6 +32,8 @@ interface SidebarProps {
   onCheckUpdates: () => void;
   onOpenShare: () => void;
   updateStatus: AppUpdateStatus;
+  lockedTabs?: string[];
+  tabsUnlocked?: boolean;
 }
 
 const NAV_ITEMS: { id: AppView; label: string; icon: typeof LayoutDashboard }[] = [
@@ -40,6 +44,8 @@ const NAV_ITEMS: { id: AppView; label: string; icon: typeof LayoutDashboard }[] 
   { id: 'calculator', label: 'Position Calc', icon: Calculator },
   { id: 'journal', label: 'Journal', icon: BookOpen },
   { id: 'sessions', label: 'Sessions & News', icon: Clock },
+  { id: 'library', label: 'Field Library', icon: Library },
+  { id: 'broker', label: 'Broker Desk', icon: Landmark },
   { id: 'django', label: 'Django Code', icon: Code2 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -67,6 +73,8 @@ export const Sidebar = memo(function Sidebar({
   onCheckUpdates,
   onOpenShare,
   updateStatus,
+  lockedTabs = [],
+  tabsUnlocked = false,
 }: SidebarProps) {
   const handleSelect = (id: AppView) => {
     onSelectView(id);
@@ -114,6 +122,7 @@ export const Sidebar = memo(function Sidebar({
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Main navigation">
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
             const active = activeView === id;
+            const showLock = !tabsUnlocked && lockedTabs.includes(id);
             return (
               <button
                 key={id}
@@ -128,6 +137,9 @@ export const Sidebar = memo(function Sidebar({
                   <Icon className="w-4 h-4 shrink-0" />
                   <span className="truncate">{label}</span>
                 </span>
+                {showLock && (
+                  <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-label="Protected tab" />
+                )}
               </button>
             );
           })}
