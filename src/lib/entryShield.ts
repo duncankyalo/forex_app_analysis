@@ -1,5 +1,4 @@
-import type { ForexPair } from '../types/trading';
-import { PAIR_SPECS } from './forexMath';
+import { getInstrumentSpec } from './marketCatalog';
 import type { ScalpInterval } from './liveMarket';
 import type { ScalpSignalResult } from './scalpEngine';
 import { type VolLiqAssessment, assessVolatilityAndLiquidity } from './volatilityLiquidity';
@@ -100,10 +99,31 @@ export function getCandleCloseCountdown(interval: ScalpInterval, nowMs: number):
   };
 }
 
-export function evaluateMarketSession(nowMs: number, marketClosed: boolean): SessionInfo {
+export function evaluateMarketSession(
+  nowMs: number,
+  marketClosed: boolean,
+  is24x7 = false,
+): SessionInfo {
   const d = new Date(nowMs);
   const utcDay = d.getUTCDay(); // 0=Sun, 6=Sat
   const utcHour = d.getUTCHours() + d.getUTCMinutes() / 60;
+
+  if (is24x7) {
+    if (utcHour >= 12 && utcHour < 20) {
+      return {
+        label: '24/7 Crypto · EU/US Peak',
+        eatWindow: '15:00–23:00 EAT',
+        quality: 'BEST',
+        note: 'Crypto never closes. Highest order-book depth and tightest spreads occur during EU/US overlap.',
+      };
+    }
+    return {
+      label: '24/7 Crypto · Live Session',
+      eatWindow: 'Open 24/7 (incl. weekends)',
+      quality: 'GOOD',
+      note: 'Real-time 24/7 Binance liquidity active with no weekend or bank rollover closure.',
+    };
+  }
 
   if (marketClosed || utcDay === 6 || (utcDay === 0 && utcHour < 21) || (utcDay === 5 && utcHour >= 22)) {
     return {
@@ -203,7 +223,7 @@ export function evaluateHtfAlignment(
 }
 
 export function evaluateEntryShield(params: {
-  pair: ForexPair;
+  pair: string;
   interval: ScalpInterval;
   signal: ScalpSignalResult;
   matrixSignals: Partial<Record<ScalpInterval, ScalpSignalResult>>;
@@ -227,9 +247,9 @@ export function evaluateEntryShield(params: {
     liveSpreadPips,
   } = params;
 
-  const spec = PAIR_SPECS[pair];
+  const spec = getInstrumentSpec(pair);
   const countdown = getCandleCloseCountdown(interval, nowMs);
-  const session = evaluateMarketSession(nowMs, marketClosed);
+  const session = evaluateMarketSession(nowMs, marketClosed, spec.is24x7);
   const regime = assessVolatilityAndLiquidity({
     pair,
     signal,

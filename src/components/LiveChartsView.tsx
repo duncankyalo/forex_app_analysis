@@ -13,7 +13,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { AppTheme, AppView, ForexPair } from '../types/trading';
-import { ALL_PAIRS, PAIR_SPECS, formatPrice } from '../lib/forexMath';
+import { ALL_PAIRS, PAIR_SPECS } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import type { MultiPairDataset } from '../lib/quantEngine';
 import {
@@ -24,10 +24,10 @@ import {
 import { type ScalpSignalResult, computeScalpSignal } from '../lib/scalpEngine';
 import {
   type GlobalFactorsPayload,
-  PAIR_TRADING_WINDOWS,
   evaluatePairMacroFactors,
   fetchGlobalFactors,
   getPairCurrentSlotRating,
+  getPairTradingWindow,
   getSessionWindowCountdown,
 } from '../lib/globalFactors';
 import { CandleLifecycleTimer } from './CandleLifecycleTimer';
@@ -47,6 +47,16 @@ import {
   saveTradingStyle,
   type TradingStyleId,
 } from '../lib/tradingStyles';
+import { MarketAssetSwitcher } from './MarketAssetSwitcher';
+import {
+  MARKET_CATEGORIES,
+  findMarketInstrument,
+  formatInstrumentPrice as formatPrice,
+  getInstrumentSpec,
+  getInstrumentsByCategory,
+  type MarketCategoryId,
+  type MarketInstrument,
+} from '../lib/marketCatalog';
 
 const Mt5Terminal = lazy(() =>
   import('./Mt5Terminal').then((m) => ({ default: m.Mt5Terminal })),
@@ -67,6 +77,10 @@ interface LiveChartsViewProps {
   onFullScreenChange?: (full: boolean) => void;
   tradingStyle?: TradingStyleId;
   onSelectTradingStyle?: (style: TradingStyleId) => void;
+  marketCategory?: MarketCategoryId;
+  selectedInstrumentSymbol?: string;
+  onSelectMarketCategory?: (cat: MarketCategoryId) => void;
+  onSelectMarketInstrument?: (inst: MarketInstrument) => void;
 }
 
 type ChartInterval = '1' | '5' | '15' | '60' | '240' | 'D' | 'W' | 'M';
@@ -223,6 +237,10 @@ export function LiveChartsView({
   onFullScreenChange,
   tradingStyle: tradingStyleProp,
   onSelectTradingStyle,
+  marketCategory = 'forex',
+  selectedInstrumentSymbol,
+  onSelectMarketCategory,
+  onSelectMarketInstrument,
 }: LiveChartsViewProps) {
   const [localStyle, setLocalStyle] = useState<TradingStyleId>(() => loadSavedTradingStyle());
   const tradingStyle = tradingStyleProp ?? localStyle;
@@ -316,7 +334,25 @@ export function LiveChartsView({
 
   const activeScalpIv = TV_TO_SCALP_INTERVAL[interval];
   const isLight = LIGHT_THEMES.has(theme);
-  const tvSymbol = LIVE_FEED_SYMBOLS[signalPair];
+  const selectedInst = selectedInstrumentSymbol ? findMarketInstrument(selectedInstrumentSymbol) : null;
+  const activeSymbol = selectedInst?.symbol || signalPair;
+  const isExtendedMarket = Boolean(selectedInst && !selectedInst.corePair);
+  const tvSymbol = selectedInst?.tvSymbol || LIVE_FEED_SYMBOLS[signalPair];
+
+  const handleSelectMt5Symbol = (sym: string) => {
+    const inst = findMarketInstrument(sym);
+    if (inst && onSelectMarketInstrument) {
+      onSelectMarketInstrument(inst);
+      return;
+    }
+    if (inst?.corePair) {
+      onSelectSignalPair(inst.corePair);
+    }
+  };
+
+  useEffect(() => {
+    setLiveSpreadPips(null);
+  }, [activeSymbol]);
 
   useEffect(() => {
     const tickMs = fullScreen ? 1000 : 10_000;
@@ -357,7 +393,7 @@ export function LiveChartsView({
     setTfPayloads({});
     const targets: ScalpInterval[] = Array.from(new Set([activeScalpIv, '5m', '15m', '1h', '4h', '1d', '1wk', '1mo']));
     void Promise.allSettled(
-      targets.map((iv) => fetchLiveScalpData(signalPair, iv).then((p) => ({ iv, p }))),
+      targets.map((iv) => fetchLiveScalpData(activeSymbol, iv).then((p) => ({ iv, p }))),
     ).then((results) => {
       if (!active) return;
       const next: Partial<Record<ScalpInterval, LiveScalpPayload>> = {};
@@ -370,12 +406,12 @@ export function LiveChartsView({
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signalPair]);
+  }, [activeSymbol]);
 
   useEffect(() => {
     let active = true;
-    if (!tfPayloads[activeScalpIv] || tfPayloads[activeScalpIv]?.pair !== signalPair) {
-      void fetchLiveScalpData(signalPair, activeScalpIv)
+    if (!tfPayloads[activeScalpIv] || tfPayloads[activeScalpIv]?.pair !== activeSymbol) {
+      void fetchLiveScalpData(activeSymbol, activeScalpIv)
         .then((p) => {
           if (active) setTfPayloads((prev) => ({ ...prev, [activeScalpIv]: p }));
         })
@@ -391,7 +427,7 @@ export function LiveChartsView({
           : 60_000;
     const t = window.setInterval(() => {
       if (document.hidden || !active) return;
-      void fetchLiveScalpData(signalPair, activeScalpIv)
+      void fetchLiveScalpData(activeSymbol, activeScalpIv)
         .then((p) => {
           if (active) setTfPayloads((prev) => ({ ...prev, [activeScalpIv]: p }));
         })
@@ -401,45 +437,48 @@ export function LiveChartsView({
       active = false;
       window.clearInterval(t);
     };
-  }, [signalPair, activeScalpIv, chartEngine]);
+  }, [activeSymbol, activeScalpIv, chartEngine]);
 
   const macroEval = useMemo(
-    () => evaluatePairMacroFactors(signalPair, globalFactors),
-    [signalPair, globalFactors],
+    () => evaluatePairMacroFactors(activeSymbol, globalFactors),
+    [activeSymbol, globalFactors],
   );
 
   const matrixSignals = useMemo(() => {
     const out: Partial<Record<ScalpInterval, ScalpSignalResult>> = {};
     for (const iv of Object.keys(tfPayloads) as ScalpInterval[]) {
       const payload = tfPayloads[iv];
-      if (payload && payload.pair === signalPair && payload.bars.length >= 25) {
-        const res = computeScalpSignal(signalPair, iv, payload.bars, payload.marketClosed, macroEval);
+      if (payload && payload.pair === activeSymbol && payload.bars.length >= 25) {
+        const res = computeScalpSignal(activeSymbol, iv, payload.bars, payload.marketClosed, macroEval);
         if (res) out[iv] = res;
       }
     }
     return out;
-  }, [tfPayloads, signalPair, macroEval]);
+  }, [tfPayloads, activeSymbol, macroEval]);
 
   const activeSignal = matrixSignals[activeScalpIv] ?? null;
-  const activePayload = tfPayloads[activeScalpIv]?.pair === signalPair ? tfPayloads[activeScalpIv] : null;
-  const pairWin = PAIR_TRADING_WINDOWS[signalPair];
-  const slotNow = getPairCurrentSlotRating(signalPair, nowMs);
+  const activePayload = tfPayloads[activeScalpIv]?.pair === activeSymbol ? tfPayloads[activeScalpIv] : null;
+  const active1hBias: 'BUY' | 'SELL' | 'WAIT' = isExtendedMarket
+    ? matrixSignals['1h']?.action ?? activeSignal?.action ?? 'WAIT'
+    : signalAlert.action;
+  const pairWin = getPairTradingWindow(activeSymbol);
+  const slotNow = getPairCurrentSlotRating(activeSymbol, nowMs);
   const sessionTimer = useMemo(
-    () => getSessionWindowCountdown(signalPair, nowMs),
-    [signalPair, nowMs],
+    () => getSessionWindowCountdown(activeSymbol, nowMs),
+    [activeSymbol, nowMs],
   );
   const volLiq = useMemo(() => {
     if (!activeSignal) return null;
     const marketClosed = Boolean(activePayload?.marketClosed);
-    const session = evaluateMarketSession(nowMs, marketClosed);
+    const session = evaluateMarketSession(nowMs, marketClosed, Boolean(selectedInst?.is24x7));
     return assessVolatilityAndLiquidity({
-      pair: signalPair,
+      pair: activeSymbol,
       signal: activeSignal,
       session,
       marketClosed,
       liveSpreadPips,
     });
-  }, [activeSignal, activePayload?.marketClosed, nowMs, signalPair, liveSpreadPips]);
+  }, [activeSignal, activePayload?.marketClosed, nowMs, activeSymbol, liveSpreadPips, selectedInst?.is24x7]);
   const volLiqChipClass =
     volLiq?.verdict === 'TRADE'
       ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
@@ -477,7 +516,7 @@ export function LiveChartsView({
       // ignore storage errors
     }
   };
-  const sigKey = `${signalPair}|${activeScalpIv}|${activeSignal?.action ?? 'WAIT'}`;
+  const sigKey = `${activeSymbol}|${activeScalpIv}|${activeSignal?.action ?? 'WAIT'}`;
   if (stableRef.current.key !== sigKey) {
     stableRef.current = { key: sigKey, sinceMs: Date.now() };
   }
@@ -487,7 +526,7 @@ export function LiveChartsView({
   const shieldOverlay = useMemo(() => {
     if (!activeSignal) return null;
     const ev = evaluateEntryShield({
-      pair: signalPair,
+      pair: activeSymbol,
       interval: activeScalpIv,
       signal: activeSignal,
       matrixSignals,
@@ -524,7 +563,7 @@ export function LiveChartsView({
     };
   }, [
     activeSignal,
-    signalPair,
+    activeSymbol,
     activeScalpIv,
     matrixSignals,
     nowMs,
@@ -663,9 +702,9 @@ export function LiveChartsView({
   }, [liveDataset]);
 
   const actionClass =
-    signalAlert.action === 'BUY'
+    active1hBias === 'BUY'
       ? 'bg-emerald-600 text-white'
-      : signalAlert.action === 'SELL'
+      : active1hBias === 'SELL'
         ? 'bg-rose-600 text-white'
         : 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/30';
 
@@ -681,10 +720,10 @@ export function LiveChartsView({
             {chartEngine === 'mt5'
               ? 'MT5-style practice terminal on live '
               : 'Real-time streaming '}
-            <strong className="text-stone-800 dark:text-stone-200">{signalPair}</strong>
+            <strong className="text-stone-800 dark:text-stone-200">{activeSymbol}</strong>
             {chartEngine === 'mt5'
-              ? ' candles (EAT / Nairobi clock) with one-click Buy & Sell, SL/TP, and pending orders.'
-              : ' candles (EAT / Nairobi clock) paired with your server FX feed below.'}
+              ? ' candles (EAT / Nairobi clock) with real live quotes, one-click Buy & Sell, SL/TP, and pending orders.'
+              : ' candles (EAT / Nairobi clock) paired with your server live feed below.'}
           </p>
         </div>
 
@@ -751,24 +790,36 @@ export function LiveChartsView({
         </div>
       </div>
 
+      {/* General Market Category Switcher (Forex / Crypto 24/7 / Metals & Energy / Indices / Exotics) */}
+      {onSelectMarketCategory && onSelectMarketInstrument ? (
+        <MarketAssetSwitcher
+          activeCategory={marketCategory}
+          onSelectCategory={onSelectMarketCategory}
+          selectedSymbol={selectedInstrumentSymbol || signalPair}
+          onSelectInstrument={onSelectMarketInstrument}
+        />
+      ) : null}
+
       {/* Pair Picker + Signal Strip */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5">
-          {ALL_PAIRS.map((p) => (
-            <button
-              key={p}
-              type="button"
-              onClick={() => onSelectSignalPair(p)}
-              className={`px-2.5 py-1.5 text-xs font-mono font-semibold rounded-md border transition-colors ${
-                signalPair === p
-                  ? 'border-amber-500 bg-amber-500/15 text-stone-900 dark:text-stone-100'
-                  : 'border-stone-200 dark:border-white/10 text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-white/5'
-              }`}
-            >
-              {p}
-            </button>
-          ))}
-        </div>
+        {!(onSelectMarketCategory && onSelectMarketInstrument) && (
+          <div className="flex flex-wrap gap-1.5">
+            {ALL_PAIRS.map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => onSelectSignalPair(p)}
+                className={`px-2.5 py-1.5 text-xs font-mono font-semibold rounded-md border transition-colors ${
+                  signalPair === p
+                    ? 'border-amber-500 bg-amber-500/15 text-stone-900 dark:text-stone-100'
+                    : 'border-stone-200 dark:border-white/10 text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-white/5'
+                }`}
+              >
+                {p}
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
           <TradingStyleButton
@@ -779,9 +830,9 @@ export function LiveChartsView({
           />
           <span
             className={`px-2 py-0.5 rounded font-bold ${actionClass}`}
-            title="1H Overview Bias (quick big-picture check)"
+            title={`1H Overview Bias for ${activeSymbol}`}
           >
-            1H Bias: {signalAlert.action}
+            1H Bias: {active1hBias}
           </span>
           {activeSignal && (
             <>
@@ -793,13 +844,13 @@ export function LiveChartsView({
                       ? 'bg-rose-600 text-white'
                       : 'bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/30'
                 }`}
-                title={`${activeSignal.totalRules}-Model Signal on ${activeScalpIv.toUpperCase()}`}
+                title={`${activeSignal.totalRules}-Model Signal on ${activeSymbol} ${activeScalpIv.toUpperCase()}`}
               >
                 {activeScalpIv.toUpperCase()} {activeSignal.totalRules}M: {activeSignal.action} ({activeSignal.buyVotes}B/{activeSignal.sellVotes}S)
               </span>
               <span
                 className="px-2 py-0.5 rounded border border-stone-300 dark:border-white/15 text-stone-800 dark:text-stone-100 text-[10px] font-semibold"
-                title={`Model Auto SL ${formatPrice(activeSignal.stopLoss, signalPair)} / TP ${formatPrice(activeSignal.takeProfit, signalPair)}`}
+                title={`Model Auto SL ${formatPrice(activeSignal.stopLoss, activeSymbol)} / TP ${formatPrice(activeSignal.takeProfit, activeSymbol)}`}
               >
                 SL <span className="text-rose-600 dark:text-rose-400">{activeSignal.slPips.toFixed(0)}p</span> · TP <span className="text-emerald-600 dark:text-emerald-400">{activeSignal.tpPips.toFixed(0)}p</span>
               </span>
@@ -820,7 +871,7 @@ export function LiveChartsView({
             </span>
           )}
           <span className="text-[10px] text-stone-500 dark:text-stone-400">
-            {slotNow.eatClock} ({slotNow.rating}) · {liveSpreadPips !== null ? `${liveSpreadPips}p live` : `Std ${PAIR_SPECS[signalPair].typicalSpreadPips}p`}
+            {selectedInst?.is24x7 ? '24/7 Live · ' : ''}{slotNow.eatClock} ({slotNow.rating}) · {liveSpreadPips !== null ? `${liveSpreadPips} live` : `Std ${getInstrumentSpec(activeSymbol).typicalSpread}`}
           </span>
         </div>
       </div>
@@ -884,19 +935,23 @@ export function LiveChartsView({
             <div className="flex items-center justify-between gap-1.5 px-2.5 sm:px-3 py-1.5 overflow-x-auto">
               <div className="flex items-center gap-1.5 min-w-0 shrink-0">
                 <select
-                  aria-label="Select trading pair"
-                  value={signalPair}
-                  onChange={(e) => onSelectSignalPair(e.target.value as ForexPair)}
+                  aria-label="Select trading instrument"
+                  value={activeSymbol}
+                  onChange={(e) => handleSelectMt5Symbol(e.target.value)}
                   className="md:hidden px-1.5 py-1 text-[11px] font-mono font-bold rounded border border-amber-500/60 bg-white dark:bg-black/60 text-stone-900 dark:text-stone-100 shrink-0"
                 >
-                  {ALL_PAIRS.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
+                  {MARKET_CATEGORIES.map((cat) => (
+                    <optgroup key={cat.id} label={cat.title}>
+                      {getInstrumentsByCategory(cat.id).map((m) => (
+                        <option key={m.symbol} value={m.symbol}>
+                          {m.symbol}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
                 <span className="hidden md:inline font-mono text-xs font-bold text-stone-900 dark:text-stone-100 shrink-0">
-                  {signalPair}
+                  {activeSymbol}
                 </span>
 
                 <TradingStyleButton
@@ -946,18 +1001,18 @@ export function LiveChartsView({
 
                 {fsWidgetsOpen && (
                   <div className="hidden xl:flex items-center gap-1 pl-1">
-                    {ALL_PAIRS.map((p) => (
+                    {getInstrumentsByCategory(selectedInst?.category ?? marketCategory).map((m) => (
                       <button
-                        key={p}
+                        key={m.symbol}
                         type="button"
-                        onClick={() => onSelectSignalPair(p)}
-                        className={`px-2 py-0.5 text-[10px] font-mono rounded border ${
-                          signalPair === p
+                        onClick={() => handleSelectMt5Symbol(m.symbol)}
+                        className={`px-2 py-0.5 text-[10px] font-mono rounded border whitespace-nowrap ${
+                          activeSymbol === m.symbol
                             ? 'border-amber-500 bg-amber-500/20 text-stone-900 dark:text-stone-100 font-bold'
                             : 'border-stone-200 dark:border-white/10 text-stone-500 dark:text-stone-400'
                         }`}
                       >
-                        {p}
+                        {m.symbol}
                       </button>
                     ))}
                   </div>
@@ -1010,8 +1065,13 @@ export function LiveChartsView({
               <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-t border-stone-200/80 dark:border-white/10">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${actionClass}`}>
-                    1H: {signalAlert.action}
+                    1H: {active1hBias}
                   </span>
+                  {selectedInst?.is24x7 && (
+                    <span className="px-2 py-0.5 rounded border border-emerald-500/45 bg-emerald-500/15 font-mono text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                      24/7 LIVE
+                    </span>
+                  )}
                   {activeSignal && (
                     <span className="px-2 py-0.5 rounded font-mono text-[11px] font-bold border border-stone-300 dark:border-white/20 text-stone-800 dark:text-stone-100">
                       {activeScalpIv.toUpperCase()} {activeSignal.totalRules}M: {activeSignal.action} · SL {activeSignal.slPips.toFixed(0)}p / TP {activeSignal.tpPips.toFixed(0)}p
@@ -1025,7 +1085,11 @@ export function LiveChartsView({
                       V:{volLiq.volatility} · L:{volLiq.liquidity} · {volLiq.verdict}
                     </span>
                   )}
-                  <CandleLifecycleTimer interval={activeScalpIv} compact />
+                  <CandleLifecycleTimer
+                    interval={activeScalpIv}
+                    marketClosed={Boolean(activePayload?.marketClosed)}
+                    compact
+                  />
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono tabular-nums">
                     <span
                       className={`px-2 py-0.5 rounded border whitespace-nowrap ${
@@ -1080,21 +1144,23 @@ export function LiveChartsView({
                       TV
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowFsShield((v) => !v)}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border whitespace-nowrap ${
-                      showFsShield
-                        ? 'border-amber-500 bg-amber-500 text-stone-950'
-                        : shieldOverlay?.verdict === 'CONFIRMED'
-                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : shieldOverlay?.verdict === 'BLOCKED'
-                            ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                            : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                    }`}
-                  >
-                    <span>Shield{shieldOverlay ? `: ${shieldOverlay.verdict === 'CONFIRMED' ? 'OK' : shieldOverlay.verdict === 'CAUTION' ? 'WAIT' : 'STOP'}` : ''}</span>
-                  </button>
+                  {activeSignal && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFsShield((v) => !v)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md border whitespace-nowrap ${
+                        showFsShield
+                          ? 'border-amber-500 bg-amber-500 text-stone-950'
+                          : shieldOverlay?.verdict === 'CONFIRMED'
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : shieldOverlay?.verdict === 'BLOCKED'
+                              ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      <span>Shield{shieldOverlay ? `: ${shieldOverlay.verdict === 'CONFIRMED' ? 'OK' : shieldOverlay.verdict === 'CAUTION' ? 'WAIT' : 'STOP'}` : ''}</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -1104,7 +1170,7 @@ export function LiveChartsView({
         {fullScreen && fsWidgetsOpen && showFsShield && activeSignal && (
           <div className="shrink-0 max-h-[46vh] overflow-y-auto px-3 py-2 border-b border-stone-200 dark:border-white/10 bg-white dark:bg-[#0b0c0b]">
             <EntryShieldPanel
-              pair={signalPair}
+              pair={activeSymbol}
               interval={activeScalpIv}
               signal={activeSignal}
               matrixSignals={matrixSignals}
@@ -1123,8 +1189,8 @@ export function LiveChartsView({
             }
           >
             <Mt5Terminal
-              signalPair={signalPair}
-              onSelectSignalPair={onSelectSignalPair}
+              signalPair={activeSymbol}
+              onSelectSignalPair={handleSelectMt5Symbol}
               activeInterval={activeScalpIv}
               payload={activePayload}
               liveDataset={liveDataset}
@@ -1164,7 +1230,7 @@ export function LiveChartsView({
           const cdSec = shieldOverlay.cooldownSecondsLeft % 60;
           const cdText = `${String(cdMin).padStart(2, '0')}:${String(cdSec).padStart(2, '0')}`;
           const copyPrice = (tag: string, px: number) => {
-            const val = formatPrice(px, signalPair);
+            const val = formatPrice(px, activeSymbol);
             if (navigator.clipboard) void navigator.clipboard.writeText(val).catch(() => {});
             setCopiedLvl(`${tag} ${val}`);
             window.setTimeout(() => setCopiedLvl(''), 1500);
@@ -1273,21 +1339,21 @@ export function LiveChartsView({
                         onClick={() => copyPrice('Limit', shieldOverlay.pullbackLimitPrice)}
                         className="px-1.5 py-1 rounded border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500 hover:text-stone-950 text-amber-800 dark:text-amber-200 font-bold cursor-pointer truncate"
                       >
-                        L {formatPrice(shieldOverlay.pullbackLimitPrice, signalPair)}
+                        L {formatPrice(shieldOverlay.pullbackLimitPrice, activeSymbol)}
                       </button>
                       <button
                         type="button"
                         onClick={() => copyPrice('Stop', shieldOverlay.confirmStopPrice)}
                         className="px-1.5 py-1 rounded border border-teal-500/50 bg-teal-500/15 hover:bg-teal-600 hover:text-white text-teal-800 dark:text-teal-200 font-bold cursor-pointer truncate"
                       >
-                        S {formatPrice(shieldOverlay.confirmStopPrice, signalPair)}
+                        S {formatPrice(shieldOverlay.confirmStopPrice, activeSymbol)}
                       </button>
                       <button
                         type="button"
                         onClick={() => copyPrice('BE', shieldOverlay.breakEvenPrice)}
                         className="px-1.5 py-1 rounded border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-600 hover:text-white text-emerald-800 dark:text-emerald-200 font-bold cursor-pointer truncate"
                       >
-                        BE {formatPrice(shieldOverlay.breakEvenPrice, signalPair)}
+                        BE {formatPrice(shieldOverlay.breakEvenPrice, activeSymbol)}
                       </button>
                     </div>
                   </div>
@@ -1337,7 +1403,7 @@ export function LiveChartsView({
       {/* Synced Entry Shield (Green/Red Entry Bar) right under the live chart */}
       {!fullScreen && activeSignal && (
         <EntryShieldPanel
-          pair={signalPair}
+          pair={activeSymbol}
           interval={activeScalpIv}
           signal={activeSignal}
           matrixSignals={matrixSignals}

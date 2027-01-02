@@ -1,4 +1,5 @@
 import type { ForexPair } from '../types/trading';
+import { getInstrumentSpec } from './marketCatalog';
 
 export interface MacroBenchmarkItem {
   key: string;
@@ -54,7 +55,7 @@ export interface MacroFactorVote {
 }
 
 export interface PairMacroEvaluation {
-  pair: ForexPair;
+  pair: string;
   votes: MacroFactorVote[];
   buyCount: number;
   sellCount: number;
@@ -70,7 +71,7 @@ export interface PairMacroEvaluation {
 }
 
 export interface PairDayWindow {
-  pair: ForexPair;
+  pair: string;
   morningEat: string;
   morningRating: 'BEST' | 'GOOD' | 'CHOP' | 'AVOID';
   afternoonEat: string;
@@ -226,7 +227,75 @@ export const PAIR_TRADING_WINDOWS: Record<ForexPair, PairDayWindow> = {
   },
 };
 
-export function getPairCurrentSlotRating(pair: ForexPair, nowMs: number): {
+export function getPairTradingWindow(pair: string): PairDayWindow {
+  const exact = (PAIR_TRADING_WINDOWS as Record<string, PairDayWindow | undefined>)[pair];
+  if (exact) return exact;
+  const spec = getInstrumentSpec(pair);
+  if (spec.is24x7 || spec.category === 'crypto') {
+    return {
+      pair,
+      morningEat: '06:00–12:00 EAT',
+      morningRating: 'GOOD',
+      afternoonEat: '12:00–19:00 EAT',
+      afternoonRating: 'BEST',
+      eveningEat: '19:00–23:00 EAT',
+      eveningRating: 'BEST',
+      bestWindowEat: '15:00–23:00 EAT',
+      bestUtcRange: [12, 20],
+      avoidWindowEat: '04:00–07:00 EAT',
+      recommendedTf: '15m / 1h / 4h',
+      why: 'Crypto trades 24/7 with live Binance liquidity — EU/US hours carry the deepest order books; weekends stay active.',
+    };
+  }
+  if (spec.category === 'commodities') {
+    return {
+      pair,
+      morningEat: '06:00–12:00 EAT',
+      morningRating: 'GOOD',
+      afternoonEat: '12:00–19:00 EAT',
+      afternoonRating: 'BEST',
+      eveningEat: '19:00–23:00 EAT',
+      eveningRating: 'GOOD',
+      bestWindowEat: '15:00–21:00 EAT',
+      bestUtcRange: [12, 18],
+      avoidWindowEat: '00:00–02:00 EAT',
+      recommendedTf: '15m / 1h / 4h',
+      why: 'Metals & Energy peak during London–NY COMEX/NYMEX overlap; avoid daily settlement rollover.',
+    };
+  }
+  if (spec.category === 'indices') {
+    return {
+      pair,
+      morningEat: '06:00–12:00 EAT',
+      morningRating: spec.symbol === 'GER40' ? 'BEST' : 'CHOP',
+      afternoonEat: '12:00–19:00 EAT',
+      afternoonRating: 'BEST',
+      eveningEat: '19:00–23:00 EAT',
+      eveningRating: spec.symbol === 'GER40' ? 'CHOP' : 'GOOD',
+      bestWindowEat: spec.symbol === 'GER40' ? '10:00–18:00 EAT' : '16:30–22:00 EAT',
+      bestUtcRange: spec.symbol === 'GER40' ? [7, 15] : [13.5, 19],
+      avoidWindowEat: '00:00–09:00 EAT',
+      recommendedTf: '15m / 1h',
+      why: 'Equity benchmarks move cleanest during their cash exchange open (Xetra for DAX, NYSE/Nasdaq for US indices).',
+    };
+  }
+  return {
+    pair,
+    morningEat: '06:00–12:00 EAT',
+    morningRating: 'GOOD',
+    afternoonEat: '12:00–19:00 EAT',
+    afternoonRating: 'BEST',
+    eveningEat: '19:00–23:00 EAT',
+    eveningRating: 'CHOP',
+    bestWindowEat: '10:00–17:00 EAT',
+    bestUtcRange: [7, 14],
+    avoidWindowEat: '00:00–02:00 EAT',
+    recommendedTf: '1h / 4h / 1d',
+    why: 'Emerging & exotic pairs offer tightest liquidity during local/London bank overlap; watch wide overnight spreads.',
+  };
+}
+
+export function getPairCurrentSlotRating(pair: string, nowMs: number): {
   slot: 'MORNING' | 'AFTERNOON' | 'EVENING' | 'NIGHT';
   rating: 'BEST' | 'GOOD' | 'CHOP' | 'AVOID';
   eatClock: string;
@@ -236,7 +305,26 @@ export function getPairCurrentSlotRating(pair: ForexPair, nowMs: number): {
   const d = new Date(eatMs);
   const eatHour = d.getUTCHours() + d.getUTCMinutes() / 60;
   const eatClock = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} EAT`;
-  const w = PAIR_TRADING_WINDOWS[pair];
+  const w = getPairTradingWindow(pair);
+  const spec = getInstrumentSpec(pair);
+
+  // Crypto trades 24/7 with no daily bank rollover trap
+  if (spec.is24x7) {
+    if (eatHour >= 15 && eatHour < 23) {
+      return {
+        slot: eatHour < 19 ? 'AFTERNOON' : 'EVENING',
+        rating: 'BEST',
+        eatClock,
+        advice: `24/7 Crypto peak EU/US depth (${w.bestWindowEat}) on ${pair}.`,
+      };
+    }
+    return {
+      slot: eatHour >= 6 && eatHour < 12 ? 'MORNING' : eatHour >= 12 && eatHour < 19 ? 'AFTERNOON' : 'NIGHT',
+      rating: 'GOOD',
+      eatClock,
+      advice: `24/7 live Binance feed active on ${pair}. Watch volatility during quieter hours (${w.avoidWindowEat}).`,
+    };
+  }
 
   if (eatHour >= 0 && eatHour < 2) {
     return {
@@ -265,7 +353,7 @@ export function getPairCurrentSlotRating(pair: ForexPair, nowMs: number): {
       eatClock,
       advice: inPeak
         ? `Peak low-noise overlap (${w.bestWindowEat}) for ${pair} — tightest spreads of the day.`
-        : `Warming into peak London–NY overlap (${w.bestWindowEat}).`,
+        : `Warming into peak session (${w.bestWindowEat}).`,
     };
   }
   if (eatHour >= 19 && eatHour < 23) {
@@ -279,7 +367,7 @@ export function getPairCurrentSlotRating(pair: ForexPair, nowMs: number): {
           : `Evening liquidity fades on ${pair} — avoid chasing late breakouts.`,
     };
   }
-  const earlyAsiaOk = pair === 'USD/JPY' || pair === 'AUD/USD';
+  const earlyAsiaOk = pair === 'USD/JPY' || pair === 'AUD/USD' || pair === 'NZD/USD';
   return {
     slot: 'NIGHT',
     rating: earlyAsiaOk && eatHour >= 3 ? 'GOOD' : 'CHOP',
@@ -332,7 +420,7 @@ function evalWindowSet(ranges: Array<[number, number]>, nowMin: number): { activ
 }
 
 export function getSessionWindowCountdown(
-  pair: ForexPair,
+  pair: string,
   nowMs: number,
 ): {
   inBest: boolean;
@@ -343,7 +431,7 @@ export function getSessionWindowCountdown(
   const eatMs = nowMs + 3 * 3600_000;
   const d = new Date(eatMs);
   const nowMin = d.getUTCHours() * 60 + d.getUTCMinutes();
-  const w = PAIR_TRADING_WINDOWS[pair];
+  const w = getPairTradingWindow(pair);
   const best = evalWindowSet(parseEatRanges(w.bestWindowEat), nowMin);
   const avoid = evalWindowSet(parseEatRanges(w.avoidWindowEat), nowMin);
   return {
@@ -363,11 +451,13 @@ export async function fetchGlobalFactors(): Promise<GlobalFactorsPayload> {
 }
 
 export function evaluatePairMacroFactors(
-  pair: ForexPair,
+  pair: string,
   data: GlobalFactorsPayload | null,
 ): PairMacroEvaluation | null {
   if (!data) return null;
-  const [base, quote] = pair.split('/') as [string, string];
+  const spec = getInstrumentSpec(pair);
+  const base = spec.base;
+  const quote = spec.quote;
   const b = data.benchmarks;
   const votes: MacroFactorVote[] = [];
 
@@ -401,7 +491,16 @@ export function evaluatePairMacroFactors(
     if (pair === 'USD/JPY' || pair === 'USD/CHF') {
       if (bps >= 3) yVote = 'BUY';
       else if (bps <= -3) yVote = 'SELL';
-    } else if (pair === 'XAU/USD' || pair === 'EUR/USD' || pair === 'GBP/USD' || pair === 'AUD/USD') {
+    } else if (
+      pair === 'XAU/USD' ||
+      pair === 'XAG/USD' ||
+      pair === 'EUR/USD' ||
+      pair === 'GBP/USD' ||
+      pair === 'AUD/USD' ||
+      pair === 'NZD/USD' ||
+      spec.category === 'crypto' ||
+      spec.category === 'indices'
+    ) {
       if (bps >= 3) yVote = 'SELL';
       else if (bps <= -3) yVote = 'BUY';
     } else if (pair === 'EUR/JPY' || pair === 'GBP/JPY') {
@@ -416,12 +515,22 @@ export function evaluatePairMacroFactors(
   const vix = b.vix;
   let rVote: 'BUY' | 'SELL' | 'WAIT' = 'WAIT';
   const regime = data.derived.riskRegime;
+  const isRiskOnAsset =
+    pair === 'AUD/USD' ||
+    pair === 'NZD/USD' ||
+    pair === 'EUR/JPY' ||
+    pair === 'GBP/JPY' ||
+    pair === 'USD/JPY' ||
+    pair === 'GBP/USD' ||
+    spec.category === 'crypto' ||
+    spec.category === 'indices';
+  const isSafeHavenMetal = pair === 'XAU/USD' || pair === 'XAG/USD';
   if (regime === 'RISK_ON') {
-    if (pair === 'AUD/USD' || pair === 'EUR/JPY' || pair === 'GBP/JPY' || pair === 'USD/JPY' || pair === 'GBP/USD') rVote = 'BUY';
-    else if (pair === 'XAU/USD') rVote = 'SELL';
+    if (isRiskOnAsset) rVote = 'BUY';
+    else if (isSafeHavenMetal) rVote = 'SELL';
   } else if (regime === 'RISK_OFF') {
-    if (pair === 'XAU/USD') rVote = 'BUY';
-    else if (pair === 'AUD/USD' || pair === 'EUR/JPY' || pair === 'GBP/JPY' || pair === 'USD/JPY' || pair === 'GBP/USD') rVote = 'SELL';
+    if (isSafeHavenMetal) rVote = 'BUY';
+    else if (isRiskOnAsset) rVote = 'SELL';
   }
   const rDetail = vix
     ? `${regime.replace('_', '-')} · VIX ${vix.price.toFixed(1)} (${vix.change24hPct >= 0 ? '+' : ''}${vix.change24hPct.toFixed(1)}%)`
@@ -443,13 +552,18 @@ export function evaluatePairMacroFactors(
     if (b.copper.change24hPct >= 0.6) cVote = 'BUY';
     else if (b.copper.change24hPct <= -0.6) cVote = 'SELL';
     cDetail = `Copper $${b.copper.price.toFixed(2)} (${b.copper.change24hPct >= 0 ? '+' : ''}${b.copper.change24hPct.toFixed(2)}%) → AUD`;
-  } else if (pair === 'XAU/USD' && b.gold) {
+  } else if ((pair === 'XAU/USD' || pair === 'XAG/USD') && b.gold) {
     cLive = true;
     if (b.gold.change24hPct >= 0.35) cVote = 'BUY';
     else if (b.gold.change24hPct <= -0.35) cVote = 'SELL';
     const gs = data.derived.goldSilverRatio;
     cDetail = `GC=F $${b.gold.price.toFixed(0)} (${b.gold.change24hPct >= 0 ? '+' : ''}${b.gold.change24hPct.toFixed(2)}%)${gs ? ` · Au/Ag ${gs}` : ''}`;
-  } else if ((pair === 'EUR/USD' || pair === 'EUR/JPY') && b.stoxx50) {
+  } else if ((pair === 'WTI/USD' || pair === 'NG/USD') && b.oil) {
+    cLive = true;
+    if (b.oil.change24hPct >= 0.5) cVote = 'BUY';
+    else if (b.oil.change24hPct <= -0.5) cVote = 'SELL';
+    cDetail = `WTI Oil $${b.oil.price.toFixed(2)} (${b.oil.change24hPct >= 0 ? '+' : ''}${b.oil.change24hPct.toFixed(2)}%) → energy`;
+  } else if ((pair === 'EUR/USD' || pair === 'EUR/JPY' || pair === 'GER40' || pair === 'EUR/GBP') && b.stoxx50) {
     cLive = true;
     if (b.stoxx50.change24hPct >= 0.45) cVote = 'BUY';
     else if (b.stoxx50.change24hPct <= -0.45) cVote = 'SELL';
@@ -486,12 +600,14 @@ export function evaluatePairMacroFactors(
     isLive: data.headlines.length > 0,
   });
 
-  // 6. Central Bank Rate Differential (structural carry tilt)
+  // 6. Central Bank Rate Differential (structural carry tilt for FX pairs)
+  const hasBaseRate = Object.prototype.hasOwnProperty.call(POLICY_RATE_REF, base);
+  const hasQuoteRate = Object.prototype.hasOwnProperty.call(POLICY_RATE_REF, quote);
   const rBase = POLICY_RATE_REF[base] ?? 0;
   const rQuote = POLICY_RATE_REF[quote] ?? 0;
   const diff = Number((rBase - rQuote).toFixed(2));
   let carryVote: 'BUY' | 'SELL' | 'WAIT' = 'WAIT';
-  if (pair !== 'XAU/USD') {
+  if (spec.category === 'forex' && hasBaseRate && hasQuoteRate) {
     if (diff >= 1.0) carryVote = 'BUY';
     else if (diff <= -1.0) carryVote = 'SELL';
   }
@@ -500,14 +616,21 @@ export function evaluatePairMacroFactors(
     label: 'Rate Carry Bias',
     vote: carryVote,
     detail:
-      pair === 'XAU/USD'
-        ? `US ref ${rQuote.toFixed(2)}% (zero-yield metal)`
-        : `${base} ${rBase.toFixed(2)}% vs ${quote} ${rQuote.toFixed(2)}% (${diff >= 0 ? '+' : ''}${diff.toFixed(2)}%)`,
+      spec.category === 'crypto'
+        ? `24/7 digital asset (no central bank carry)`
+        : !hasBaseRate || !hasQuoteRate
+          ? `US ref ${rQuote.toFixed(2)}% (${spec.category})`
+          : `${base} ${rBase.toFixed(2)}% vs ${quote} ${rQuote.toFixed(2)}% (${diff >= 0 ? '+' : ''}${diff.toFixed(2)}%)`,
     isLive: false,
   });
 
-  // High-Impact Event Blackout check (±60m around scheduled high-impact news for pair currencies)
-  const relevantCurrencies = pair === 'XAU/USD' ? ['USD'] : [base, quote];
+  // High-Impact Event Blackout check (±60m around scheduled high-impact news for relevant currencies)
+  const relevantCurrencies =
+    spec.category === 'forex' || spec.category === 'exotics'
+      ? Array.from(new Set([base, quote]))
+      : spec.symbol === 'GER40'
+        ? ['EUR', 'USD']
+        : ['USD'];
   const imminent = data.upcomingHighImpact.find(
     (ev) =>
       relevantCurrencies.includes(ev.currency) &&

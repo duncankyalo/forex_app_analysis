@@ -48,6 +48,12 @@ import {
 } from '../lib/forexMath';
 import type { CombinedSignalAlert } from '../lib/signalEngine';
 import type { MultiPairDataset } from '../lib/quantEngine';
+import { MarketAssetSwitcher } from './MarketAssetSwitcher';
+import {
+  findMarketInstrument,
+  type MarketCategoryId,
+  type MarketInstrument,
+} from '../lib/marketCatalog';
 
 export interface CustomPaperOrder {
   direction: 'BUY' | 'SELL';
@@ -105,6 +111,10 @@ interface OverviewViewProps {
   onRefreshLiveData: () => void;
   isRefreshingLive: boolean;
   activeScene?: ThemeScene | null;
+  marketCategory?: MarketCategoryId;
+  selectedInstrumentSymbol?: string;
+  onSelectMarketCategory?: (cat: MarketCategoryId) => void;
+  onSelectMarketInstrument?: (inst: MarketInstrument) => void;
 }
 
 export function OverviewView({
@@ -132,6 +142,10 @@ export function OverviewView({
   onRefreshLiveData,
   isRefreshingLive,
   activeScene,
+  marketCategory = 'forex',
+  selectedInstrumentSymbol,
+  onSelectMarketCategory,
+  onSelectMarketInstrument,
 }: OverviewViewProps) {
   const activeBroker = BROKER_OPTIONS[0];
   const activeDuration = DURATION_OPTIONS[1];
@@ -326,6 +340,18 @@ export function OverviewView({
             </button>
           </div>
         </div>
+
+        {onSelectMarketCategory && onSelectMarketInstrument && (
+          <div className="relative z-10 pt-2">
+            <MarketAssetSwitcher
+              activeCategory={marketCategory}
+              onSelectCategory={onSelectMarketCategory}
+              selectedSymbol={selectedInstrumentSymbol || signalPair}
+              onSelectInstrument={onSelectMarketInstrument}
+              compact
+            />
+          </div>
+        )}
 
         <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
           <div className="space-y-1">
@@ -574,6 +600,16 @@ export function OverviewView({
               nowUtc={nowUtc}
               onRecordClosedPaperTrade={onRecordClosedPaperTrade}
               volLiq={volLiq}
+              marketClosed={
+                selectedInstrumentSymbol
+                  ? !(findMarketInstrument(selectedInstrumentSymbol)?.is24x7)
+                    ? undefined
+                    : false
+                  : undefined
+              }
+              is24x7Instrument={Boolean(
+                selectedInstrumentSymbol && findMarketInstrument(selectedInstrumentSymbol)?.is24x7,
+              )}
               onNavigate={(v) => onNavigate(v)}
             />
 

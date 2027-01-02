@@ -1,5 +1,4 @@
-import type { ForexPair } from '../types/trading';
-import { PAIR_SPECS } from './forexMath';
+import { getInstrumentSpec } from './marketCatalog';
 import type { ScalpBar, ScalpInterval } from './liveMarket';
 import { type AdvancedQuantBundle, runAdvancedQuantModels } from './advancedQuantModels';
 import type { PairMacroEvaluation } from './globalFactors';
@@ -39,7 +38,7 @@ export interface ScalpBacktestStats {
 }
 
 export interface ScalpSignalResult {
-  pair: ForexPair;
+  pair: string;
   interval: ScalpInterval;
   intervalLabel: string;
   tradingNote: string;
@@ -462,14 +461,14 @@ function evaluateVoteAtIndex(
 }
 
 export function computeScalpSignal(
-  pair: ForexPair,
+  pair: string,
   interval: ScalpInterval,
   bars: ScalpBar[],
   marketClosed = false,
   macro?: PairMacroEvaluation | null,
 ): ScalpSignalResult | null {
   if (bars.length < 25) return null;
-  const spec = PAIR_SPECS[pair];
+  const spec = getInstrumentSpec(pair);
   const meta = INTERVAL_META[interval];
   const typicalSpreadPips = spec.typicalSpreadPips;
   const closes = bars.map((b) => b.c);

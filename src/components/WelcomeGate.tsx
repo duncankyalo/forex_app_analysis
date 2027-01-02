@@ -40,31 +40,30 @@ export function WelcomeGate({
   onOpenShare,
 }: WelcomeGateProps) {
   const [stage, setStage] = useState<'cover' | 'unlock'>('cover');
-  const [inviteCode, setInviteCode] = useState('');
   const [hasInviteLink, setHasInviteLink] = useState(false);
-
+  const [inviteCode, setInviteCode] = useState('');
   const [captchaToken, setCaptchaToken] = useState('');
   const [captchaSvg, setCaptchaSvg] = useState('');
   const [captchaAnswer, setCaptchaAnswer] = useState('');
-  const [captchaLoading, setCaptchaLoading] = useState(false);
+  const [loadingChallenge, setLoadingChallenge] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   const activeScene = resolvedScene ?? resolveActiveScene(scenePref, theme) ?? REAL_SCENES[0];
 
   const loadCaptcha = useCallback(async () => {
-    setCaptchaLoading(true);
-    setCaptchaAnswer('');
+    setLoadingChallenge(true);
     try {
       const resp = await fetch('/api/access/challenge', { cache: 'no-store' });
-      if (!resp.ok) throw new Error('Unable to load security check.');
+      if (!resp.ok) return;
       const data = (await resp.json()) as { token: string; svg: string };
       setCaptchaToken(data.token);
       setCaptchaSvg(data.svg);
+      setCaptchaAnswer('');
     } catch {
-      setErrorMsg('Could not load the human verification image. Please refresh.');
+      setErrorMsg('Could not load verification challenge.');
     } finally {
-      setCaptchaLoading(false);
+      setLoadingChallenge(false);
     }
   }, []);
 
@@ -86,36 +85,24 @@ export function WelcomeGate({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
-    const trimmedCap = captchaAnswer.trim();
-
-    if (!trimmedCap) {
-      setErrorMsg('Type the 5 characters shown in the verification image.');
+    if (!captchaAnswer.trim()) {
+      setErrorMsg('Type the 5 characters shown above.');
       return;
     }
 
     setSubmitting(true);
     try {
       if (hasInviteLink) {
-        const cleanInvite = inviteCode.trim().toUpperCase();
-        if (!cleanInvite) {
-          setErrorMsg('Enter the invite code from your shared link.');
-          setSubmitting(false);
-          return;
-        }
         const resp = await fetch('/api/access/verify-invite', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            inviteCode: cleanInvite,
+            inviteCode: inviteCode.trim().toUpperCase(),
             captchaToken,
-            captchaAnswer: trimmedCap,
+            captchaAnswer: captchaAnswer.trim(),
           }),
         });
-        const payload = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean;
-          token?: string;
-          error?: string;
-        };
+        const payload = (await resp.json().catch(() => ({}))) as { token?: string; error?: string };
         if (!resp.ok || !payload.token) {
           setErrorMsg(payload.error || 'Invite code could not be verified.');
           void loadCaptcha();
@@ -130,22 +117,18 @@ export function WelcomeGate({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           captchaToken,
-          captchaAnswer: trimmedCap,
+          captchaAnswer: captchaAnswer.trim(),
         }),
       });
-      const payload = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        token?: string;
-        error?: string;
-      };
+      const payload = (await resp.json().catch(() => ({}))) as { token?: string; error?: string };
       if (!resp.ok || !payload.token) {
-        setErrorMsg(payload.error || 'Verification code did not match. Try again.');
+        setErrorMsg(payload.error || 'Verification characters did not match.');
         void loadCaptcha();
         return;
       }
       onUnlocked(payload.token);
     } catch {
-      setErrorMsg('Could not reach the verification server.');
+      setErrorMsg('Could not reach verification server.');
     } finally {
       setSubmitting(false);
     }
@@ -154,7 +137,6 @@ export function WelcomeGate({
   const eurUsd = liveMarket?.latestPrices?.['EUR/USD'];
   const xauUsd = liveMarket?.latestPrices?.['XAU/USD'];
   const usdKes = liveMarket?.rates?.KES;
-
   const captchaSrc = captchaSvg
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(captchaSvg)}`
     : '';
@@ -164,7 +146,7 @@ export function WelcomeGate({
       className="relative min-h-[100dvh] w-full overflow-x-hidden text-stone-100 flex flex-col justify-between"
       style={{ background: activeScene.fallbackGradient }}
     >
-      {/* Real-world full-bleed photography with smooth crossfade */}
+      {/* Real-world full-bleed photography */}
       {REAL_SCENES.map((scene) => {
         const isCurrent = scene.id === activeScene.id;
         return (
@@ -182,17 +164,16 @@ export function WelcomeGate({
         );
       })}
 
-      {/* Measured natural scrim so photography stays lively & luminous while copy stays razor-sharp */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 bg-gradient-to-r from-[#0e1210]/82 via-[#0e1210]/46 to-[#0e1210]/62"
+        className="pointer-events-none fixed inset-0 bg-gradient-to-r from-[#0e1210]/84 via-[#0e1210]/48 to-[#0e1210]/64"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 bg-gradient-to-t from-[#0b0e0d]/82 via-transparent to-[#0b0e0d]/42"
+        className="pointer-events-none fixed inset-0 bg-gradient-to-t from-[#0b0e0d]/84 via-transparent to-[#0b0e0d]/42"
       />
 
-      {/* Clean Top Bar */}
+      {/* Top Bar */}
       <header className="relative z-10 flex items-center justify-between gap-6 px-5 sm:px-10 py-5">
         <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
           <img
@@ -228,7 +209,7 @@ export function WelcomeGate({
           <div className="flex flex-wrap items-center gap-2 text-xs text-stone-200/90 drop-shadow-sm">
             <span>{ownerProfile.location || 'Nairobi, Kenya'}</span>
             <span aria-hidden="true">·</span>
-            <span>Forex signals &amp; multi-timeframe desk</span>
+            <span>Forex, Crypto, Metals &amp; Indices Desk</span>
           </div>
 
           <h1 className="font-display text-4xl sm:text-5xl lg:text-[3.5rem] font-semibold tracking-tight leading-[1.06] text-white drop-shadow-[0_2px_18px_rgba(0,0,0,0.45)] max-w-2xl">
@@ -239,7 +220,7 @@ export function WelcomeGate({
           </h1>
 
           <p className="text-sm sm:text-base text-stone-100/90 max-w-xl leading-relaxed drop-shadow-[0_1px_8px_rgba(0,0,0,0.4)]">
-            Live 5m, 15m, 1h, and 4h currency feeds, multi-model consensus checks, position sizing, and a disciplined trading journal in one calm workspace.
+            Live multi-asset feeds (Forex, Crypto 24/7, Metals &amp; Energy, Global Indices &amp; Exotics), style-synced charts, and disciplined 1–2% risk planning.
           </p>
 
           <div className="flex flex-wrap items-baseline gap-x-7 gap-y-3 border-y border-white/20 py-4 text-xs font-mono tabular-nums">
@@ -271,16 +252,13 @@ export function WelcomeGate({
               type="button"
               onClick={() => {
                 setStage('unlock');
-                document.getElementById('captcha-input')?.focus();
+                document.getElementById('captcha-answer-input')?.focus();
               }}
               className="group inline-flex items-center gap-2.5 px-6 py-3 rounded-lg bg-amber-400 hover:bg-amber-300 text-stone-950 text-sm font-semibold shadow-lg shadow-black/30 transition-colors whitespace-nowrap"
             >
               <span>Enter Trading Desk</span>
               <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
             </button>
-            <span className="text-xs text-stone-200/85 drop-shadow-sm">
-              Quick human check · No app password needed
-            </span>
           </div>
 
           {/* Interactive Real-Photo Scene Selector */}
@@ -320,25 +298,23 @@ export function WelcomeGate({
           </div>
         </div>
 
-        {/* Right: Calm Frosted Verification Panel */}
+        {/* Right: Quick Human Verification Panel */}
         <section
           id="ledger-access-panel"
-          className={`lg:col-span-5 rounded-xl border border-white/22 bg-[#0d1210]/74 backdrop-blur-xl p-6 sm:p-7 shadow-2xl shadow-black/40 transition-all duration-200 ${
+          className={`lg:col-span-5 rounded-xl border border-white/22 bg-[#0d1210]/78 backdrop-blur-xl p-6 sm:p-7 shadow-2xl shadow-black/40 transition-all duration-200 ${
             stage === 'unlock' ? 'ring-1 ring-amber-300/70' : ''
           }`}
         >
-          <div className="flex items-start justify-between gap-3 mb-5">
+          <div className="flex items-start justify-between gap-3 mb-4">
             <div>
-              <h2 className="font-display text-2xl font-semibold text-white tracking-tight">
-                {hasInviteLink ? 'Shared Link Access' : 'Open your desk'}
-              </h2>
-              <p className="text-xs text-stone-300 mt-1 leading-relaxed">
-                {hasInviteLink
-                  ? 'Enter your invite code and the 5 characters below.'
-                  : 'Complete this quick check to continue into Aitken Trade.'}
+              <p className="text-[10.5px] font-mono uppercase tracking-wider text-amber-300">
+                {hasInviteLink ? 'Shared Invite Link' : 'Quick Access Check'}
               </p>
+              <h2 className="font-display text-2xl font-semibold text-white tracking-tight mt-0.5">
+                {hasInviteLink ? 'Shared Link Access' : 'Verify & Enter'}
+              </h2>
             </div>
-            <ShieldCheck className="w-5 h-5 text-amber-300 shrink-0 mt-1" />
+            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-1" />
           </div>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" autoComplete="off">
@@ -355,50 +331,48 @@ export function WelcomeGate({
                     value={inviteCode}
                     onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
                     placeholder="AT-XXXX-XXXX"
-                    className="w-full pl-9 pr-3.5 py-2.5 text-sm font-mono tracking-wider uppercase rounded-lg border border-white/20 bg-black/35 text-white placeholder:tracking-normal placeholder:text-stone-400 focus:outline-none focus:border-amber-300"
+                    className="w-full pl-9 pr-3.5 py-2.5 text-sm font-mono tracking-wider uppercase rounded-lg border border-white/20 bg-black/35 text-white"
                   />
                 </div>
               </div>
             )}
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="captcha-input" className="font-medium text-stone-200">
-                  Verification code
-                </label>
-                <button
-                  type="button"
-                  onClick={() => void loadCaptcha()}
-                  disabled={captchaLoading}
-                  className="inline-flex items-center gap-1.5 text-amber-200 hover:text-amber-100 disabled:opacity-50 transition-colors"
-                >
-                  <RefreshCw className={`w-3 h-3 ${captchaLoading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
-              </div>
-
-              <div className="h-16 rounded-lg border border-white/15 bg-[#090e0c]/90 overflow-hidden flex items-center justify-center">
+            <div className="flex items-center gap-2">
+              <div className="flex-1 h-14 rounded-lg border border-white/15 bg-[#090e0c]/90 overflow-hidden flex items-center justify-center">
                 {captchaSrc ? (
                   <img
                     src={captchaSrc}
-                    alt="Security verification characters"
-                    draggable={false}
-                    className="h-full w-full object-contain pointer-events-none"
+                    alt="Human verification challenge"
+                    className="h-full w-full object-contain pointer-events-none select-none"
                   />
                 ) : (
-                  <span className="text-xs text-stone-400 font-mono">Loading check...</span>
+                  <span className="text-xs font-mono text-stone-400">Loading check...</span>
                 )}
               </div>
+              <button
+                type="button"
+                onClick={() => void loadCaptcha()}
+                disabled={loadingChallenge}
+                title="Refresh verification characters"
+                aria-label="Refresh verification characters"
+                className="p-3 rounded-lg border border-white/20 bg-black/30 hover:bg-black/45 text-stone-200 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${loadingChallenge ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
 
+            <div className="space-y-1.5">
+              <label htmlFor="captcha-answer-input" className="block text-xs font-medium text-stone-200">
+                Type the 5 characters above
+              </label>
               <input
-                id="captcha-input"
+                id="captcha-answer-input"
                 type="text"
-                inputMode="text"
                 maxLength={6}
                 value={captchaAnswer}
                 onChange={(e) => setCaptchaAnswer(e.target.value.toUpperCase())}
-                placeholder="Type the 5 characters above"
-                className="w-full px-3.5 py-2.5 text-sm font-mono tracking-[0.25em] uppercase rounded-lg border border-white/20 bg-black/35 text-white placeholder:tracking-normal placeholder:text-stone-400 focus:outline-none focus:border-amber-300"
+                placeholder="ABC12"
+                className="w-full px-3.5 py-2.5 text-center text-base font-mono tracking-[0.28em] uppercase rounded-lg border border-white/20 bg-black/35 text-white placeholder:text-stone-500 focus:outline-none focus:border-amber-300"
               />
             </div>
 
@@ -410,18 +384,18 @@ export function WelcomeGate({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !captchaToken}
               className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold shadow-md transition-colors disabled:opacity-50"
             >
-              <span>{submitting ? 'Verifying...' : 'Enter Aitken Trade'}</span>
+              <span>
+                {submitting
+                  ? 'Verifying...'
+                  : hasInviteLink
+                    ? 'Open Shared View'
+                    : 'Enter Aitken Trade'}
+              </span>
               {!submitting && <ArrowRight className="w-4 h-4" />}
             </button>
-
-            <p className="text-[11px] text-center text-stone-300/85 leading-relaxed">
-              {hasInviteLink
-                ? 'This shared link requires its invite code. Share App & Get App stay password-protected.'
-                : 'Your scene choice carries inside the app and can be changed anytime in Settings.'}
-            </p>
           </form>
         </section>
       </main>

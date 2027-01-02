@@ -1,5 +1,6 @@
-import type { AccountCurrency, ForexPair } from '../types/trading';
-import { PAIR_SPECS, USD_EXCHANGE_RATES } from './forexMath';
+import type { AccountCurrency } from '../types/trading';
+import { USD_EXCHANGE_RATES } from './forexMath';
+import { getInstrumentSpec } from './marketCatalog';
 
 export type Mt5OrderSide = 'BUY' | 'SELL';
 export type Mt5PendingType = 'BUY_LIMIT' | 'SELL_LIMIT' | 'BUY_STOP' | 'SELL_STOP';
@@ -8,7 +9,7 @@ export type Mt5CloseReason = 'MANUAL' | 'SL' | 'TP';
 
 export interface Mt5Position {
   ticket: number;
-  pair: ForexPair;
+  pair: string;
   side: Mt5OrderSide;
   lots: number;
   openPrice: number;
@@ -20,7 +21,7 @@ export interface Mt5Position {
 
 export interface Mt5PendingOrder {
   ticket: number;
-  pair: ForexPair;
+  pair: string;
   type: Mt5PendingType;
   lots: number;
   triggerPrice: number;
@@ -31,7 +32,7 @@ export interface Mt5PendingOrder {
 
 export interface Mt5ClosedTrade {
   ticket: number;
-  pair: ForexPair;
+  pair: string;
   side: Mt5OrderSide;
   lots: number;
   openPrice: number;
@@ -118,24 +119,32 @@ export interface PairQuotes {
   spreadPips: number;
 }
 
-export function getPairQuotes(pair: ForexPair, midPrice: number): PairQuotes {
-  const spec = PAIR_SPECS[pair];
+export function getPairQuotes(pair: string, midPrice: number): PairQuotes {
+  const spec = getInstrumentSpec(pair);
+  if (!Number.isFinite(midPrice) || midPrice <= 0) {
+    // Strictly never invent a fake/reference price when live market data is unavailable
+    return {
+      mid: 0,
+      bid: 0,
+      ask: 0,
+      spreadPips: spec.typicalSpreadPips,
+    };
+  }
   const spreadPrice = spec.typicalSpreadPips * spec.pipSize;
   const half = spreadPrice / 2;
-  const mid = Number.isFinite(midPrice) && midPrice > 0 ? midPrice : spec.referencePrice;
   return {
-    mid,
-    bid: Number((mid - half).toFixed(spec.decimals)),
-    ask: Number((mid + half).toFixed(spec.decimals)),
+    mid: midPrice,
+    bid: Number((midPrice - half).toFixed(spec.decimals)),
+    ask: Number((midPrice + half).toFixed(spec.decimals)),
     spreadPips: spec.typicalSpreadPips,
   };
 }
 
-export function calcPipValuePerLotUsd(pair: ForexPair, currentPrice?: number): number {
-  const spec = PAIR_SPECS[pair];
+export function calcPipValuePerLotUsd(pair: string, currentPrice?: number): number {
+  const spec = getInstrumentSpec(pair);
   const pipValueInQuote = spec.pipSize * spec.contractSize;
   if (spec.quote === 'USD') return pipValueInQuote;
-  if (spec.quote === 'JPY' && pair === 'USD/JPY' && currentPrice && currentPrice > 0) {
+  if (spec.base === 'USD' && currentPrice && currentPrice > 0) {
     return pipValueInQuote / currentPrice;
   }
   const quoteRate = USD_EXCHANGE_RATES[spec.quote as AccountCurrency] ?? 1;
@@ -143,12 +152,12 @@ export function calcPipValuePerLotUsd(pair: ForexPair, currentPrice?: number): n
 }
 
 export function calcPipsDelta(
-  pair: ForexPair,
+  pair: string,
   side: Mt5OrderSide,
   openPrice: number,
   exitPrice: number,
 ): number {
-  const spec = PAIR_SPECS[pair];
+  const spec = getInstrumentSpec(pair);
   const diff = side === 'BUY' ? exitPrice - openPrice : openPrice - exitPrice;
   return diff / spec.pipSize;
 }
@@ -158,6 +167,9 @@ export function calcPositionPnlUsd(
   quotes: PairQuotes,
 ): { exitPrice: number; pips: number; profitUsd: number } {
   const exitPrice = pos.side === 'BUY' ? quotes.bid : quotes.ask;
+  if (!Number.isFinite(exitPrice) || exitPrice <= 0) {
+    return { exitPrice: 0, pips: 0, profitUsd: 0 };
+  }
   const pips = calcPipsDelta(pos.pair, pos.side, pos.openPrice, exitPrice);
   const pipValUsd = calcPipValuePerLotUsd(pos.pair, quotes.mid);
   const profitUsd = pips * pipValUsd * pos.lots;
@@ -165,17 +177,18 @@ export function calcPositionPnlUsd(
 }
 
 export function calcMarginRequiredUsd(
-  pair: ForexPair,
+  pair: string,
   lots: number,
   price: number,
   leverage = MT5_DEFAULT_LEVERAGE,
 ): number {
-  const spec = PAIR_SPECS[pair];
+  const spec = getInstrumentSpec(pair);
   const safeLots = Math.max(0.01, lots);
-  const safePrice = price > 0 ? price : spec.referencePrice;
+  const safePrice = Number.isFinite(price) && price > 0 ? price : 0;
   const safeLev = Math.max(1, leverage);
+  if (safePrice <= 0) return 0;
   let notionalUsd = 0;
-  if (spec.pair === 'XAU/USD') {
+  if (spec.category === 'crypto' || spec.category === 'commodities' || spec.category === 'indices') {
     notionalUsd = safeLots * spec.contractSize * safePrice;
   } else if (spec.base === 'USD') {
     notionalUsd = safeLots * spec.contractSize;

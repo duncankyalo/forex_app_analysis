@@ -16,8 +16,13 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { ForexPair } from '../types/trading';
-import { ALL_PAIRS, PAIR_SPECS, formatPrice } from '../lib/forexMath';
+import {
+  ALL_INSTRUMENT_SYMBOLS,
+  MARKET_CATEGORIES,
+  formatInstrumentPrice as formatPrice,
+  getInstrumentSpec,
+  getInstrumentsByCategory,
+} from '../lib/marketCatalog';
 import {
   type LiveQuotePayload,
   type LiveScalpPayload,
@@ -57,8 +62,8 @@ import {
 } from '../lib/mt5Practice';
 
 interface Mt5TerminalProps {
-  signalPair: ForexPair;
-  onSelectSignalPair: (pair: ForexPair) => void;
+  signalPair: string;
+  onSelectSignalPair: (pair: string) => void;
   activeInterval: ScalpInterval;
   payload: LiveScalpPayload | null;
   liveDataset: MultiPairDataset | null;
@@ -208,8 +213,9 @@ export function Mt5Terminal({
     slotW: 8,
   });
 
-  // Live 2.5s spot quote + smooth forming-candle animation state
+  // Live spot quote + real multi-asset quote cache + smooth forming-candle animation state
   const [spotQuote, setSpotQuote] = useState<LiveQuotePayload | null>(null);
+  const [liveQuotesBySymbol, setLiveQuotesBySymbol] = useState<Record<string, LiveQuotePayload>>({});
   const animMidRef = useRef<number | null>(null);
   const animFromRef = useRef<number>(0);
   const animToRef = useRef<number>(0);
@@ -286,6 +292,7 @@ export function Mt5Terminal({
           .then((q) => {
             if (!active || q.pair !== signalPair) return;
             setSpotQuote(q);
+            setLiveQuotesBySymbol((prev) => ({ ...prev, [q.pair]: q }));
             lastPulseTsRef.current = performance.now();
           })
           .catch(() => {});
@@ -319,6 +326,7 @@ export function Mt5Terminal({
           const q = JSON.parse(evt.data) as LiveQuotePayload;
           if (q && q.pair === signalPair && Number.isFinite(q.price) && q.price > 0) {
             setSpotQuote(q);
+            setLiveQuotesBySymbol((prev) => ({ ...prev, [q.pair]: q }));
             lastPulseTsRef.current = performance.now();
             stopFallback();
           }
@@ -348,28 +356,46 @@ export function Mt5Terminal({
     };
   }, [signalPair]);
 
-  const bars: ScalpBar[] = useMemo(() => {
-    let base: ScalpBar[] = [];
-    if (payload && payload.pair === signalPair && payload.bars.length > 0) {
-      base = payload.bars;
-    } else {
-      const fallbackSeries = liveDataset?.prices[signalPair] ?? [];
-      if (fallbackSeries.length >= 2) {
-        const now = Math.floor(Date.now() / 1000);
-        const spec = PAIR_SPECS[signalPair];
-        base = fallbackSeries.slice(-120).map((c, i, arr) => {
-          const prev = i > 0 ? arr[i - 1] : c;
-          return {
-            ts: now - (arr.length - i) * 3600,
-            label: `#${i + 1}`,
-            o: prev,
-            h: Math.max(prev, c) + spec.pipSize * 1.5,
-            l: Math.min(prev, c) - spec.pipSize * 1.5,
-            c,
-          };
-        });
-      }
+  // Keep real live quotes updated for open positions & pending orders on other symbols
+  const otherActiveSymbolsKey = useMemo(() => {
+    const syms = new Set<string>();
+    for (const p of account.positions) {
+      if (p.pair !== signalPair) syms.add(p.pair);
     }
+    for (const o of account.pendingOrders) {
+      if (o.pair !== signalPair) syms.add(o.pair);
+    }
+    return Array.from(syms).sort().join('|');
+  }, [account.positions, account.pendingOrders, signalPair]);
+
+  useEffect(() => {
+    if (!otherActiveSymbolsKey) return;
+    const symbols = otherActiveSymbolsKey.split('|').filter(Boolean);
+    let active = true;
+    const pollOthers = () => {
+      if (!active || document.hidden) return;
+      for (const sym of symbols) {
+        void fetchLiveQuote(sym)
+          .then((q) => {
+            if (active && q && Number.isFinite(q.price) && q.price > 0) {
+              setLiveQuotesBySymbol((prev) => ({ ...prev, [q.pair]: q }));
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    pollOthers();
+    const t = window.setInterval(pollOthers, 5_000);
+    return () => {
+      active = false;
+      window.clearInterval(t);
+    };
+  }, [otherActiveSymbolsKey]);
+
+  // Use real live OHLC bars only — never synthesize fake candles
+  const bars: ScalpBar[] = useMemo(() => {
+    const base: ScalpBar[] =
+      payload && payload.pair === signalPair && payload.bars.length > 0 ? payload.bars : [];
     if (base.length === 0) return base;
     if (spotQuote && spotQuote.pair === signalPair && Number.isFinite(spotQuote.price) && spotQuote.price > 0) {
       const copy = base.slice();
@@ -381,18 +407,39 @@ export function Mt5Terminal({
       return copy;
     }
     return base;
-  }, [payload, liveDataset, signalPair, spotQuote]);
+  }, [payload, signalPair, spotQuote]);
 
-  // Build real Bid/Ask quotes for all 9 pairs
+  // Build real Bid/Ask quotes for all 27 instruments — ZERO simulated/reference fallback
   const quotesByPair = useMemo(() => {
-    const out = {} as Record<ForexPair, PairQuotes>;
-    for (const p of ALL_PAIRS) {
-      const spec = PAIR_SPECS[p];
-      let mid = spec.referencePrice;
-      const dsSeries = liveDataset?.prices[p];
+    const out: Record<string, PairQuotes> = {};
+    for (const p of ALL_INSTRUMENT_SYMBOLS) {
+      const spec = getInstrumentSpec(p);
+      let mid = 0;
+      const dsSeries = (liveDataset?.prices as Record<string, number[]> | undefined)?.[p];
       if (dsSeries && dsSeries.length > 0) {
         const last = dsSeries[dsSeries.length - 1];
         if (Number.isFinite(last) && last > 0) mid = last;
+      }
+      const cachedLive = liveQuotesBySymbol[p];
+      if (cachedLive && cachedLive.price > 0) {
+        if (
+          typeof cachedLive.bid === 'number' &&
+          typeof cachedLive.ask === 'number' &&
+          cachedLive.bid > 0 &&
+          cachedLive.ask > 0
+        ) {
+          out[p] = {
+            mid: cachedLive.price,
+            bid: cachedLive.bid,
+            ask: cachedLive.ask,
+            spreadPips:
+              typeof cachedLive.spreadPips === 'number'
+                ? cachedLive.spreadPips
+                : spec.typicalSpreadPips,
+          };
+          continue;
+        }
+        mid = cachedLive.price;
       }
       if (p === signalPair && payload && payload.pair === signalPair && payload.latestPrice > 0) {
         mid = payload.latestPrice;
@@ -420,9 +467,10 @@ export function Mt5Terminal({
       out[p] = getPairQuotes(p, mid);
     }
     return out;
-  }, [liveDataset, payload, signalPair, spotQuote]);
+  }, [liveDataset, liveQuotesBySymbol, payload, signalPair, spotQuote]);
 
-  const activeQuotes = quotesByPair[signalPair];
+  const activeQuotes = quotesByPair[signalPair] ?? getPairQuotes(signalPair, 0);
+  const hasLiveQuote = activeQuotes.mid > 0 && activeQuotes.bid > 0 && activeQuotes.ask > 0;
   const isMarketClosed =
     spotQuote && spotQuote.pair === signalPair
       ? spotQuote.marketClosed
@@ -452,7 +500,7 @@ export function Mt5Terminal({
       scheduleDraw();
       return;
     }
-    if (Math.abs(target - animToRef.current) < PAIR_SPECS[signalPair].pipSize * 0.01) {
+    if (Math.abs(target - animToRef.current) < getInstrumentSpec(signalPair).pipSize * 0.01) {
       return;
     }
     animFromRef.current = animMidRef.current;
@@ -476,14 +524,19 @@ export function Mt5Terminal({
     return found;
   }, [slTpPresetId, modelSignal]);
 
-  // Seed pending order trigger price near current market price on pair change
+  // Seed pending order trigger price near real live market price once available
   useEffect(() => {
-    const spec = PAIR_SPECS[signalPair];
+    const spec = getInstrumentSpec(signalPair);
     const q = quotesByPair[signalPair];
+    if (!q || q.mid <= 0) {
+      setTriggerInput('');
+      return;
+    }
     const delta = 15 * spec.pipSize;
     const def = pendingType === 'BUY_LIMIT' || pendingType === 'SELL_STOP' ? q.mid - delta : q.mid + delta;
     setTriggerInput(formatPrice(def, signalPair));
-  }, [signalPair, pendingType]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signalPair, pendingType, hasLiveQuote]);
 
   // Auto-trigger pending orders and SL/TP hits on every live quote refresh
   useEffect(() => {
@@ -497,9 +550,13 @@ export function Mt5Terminal({
       const nextPending: Mt5PendingOrder[] = [];
       const events: string[] = [];
 
-      // Check SL/TP on open positions first
+      // Check SL/TP on open positions first (skip if no real live quote yet)
       for (const pos of prev.positions) {
         const q = quotesByPair[pos.pair];
+        if (!q || q.mid <= 0 || q.bid <= 0 || q.ask <= 0) {
+          nextPositions.push(pos);
+          continue;
+        }
         const reason = checkSlTpHit(pos, q);
         if (reason) {
           changed = true;
@@ -535,9 +592,13 @@ export function Mt5Terminal({
         }
       }
 
-      // Check pending orders for fills
+      // Check pending orders for fills (skip if no real live quote yet)
       for (const ord of prev.pendingOrders) {
         const q = quotesByPair[ord.pair];
+        if (!q || q.mid <= 0 || q.bid <= 0 || q.ask <= 0) {
+          nextPending.push(ord);
+          continue;
+        }
         if (shouldTriggerPending(ord, q)) {
           changed = true;
           const side = pendingSide(ord.type);
@@ -579,8 +640,8 @@ export function Mt5Terminal({
     let floatingUsd = 0;
     let usedMarginUsd = 0;
     for (const pos of account.positions) {
-      const q = quotesByPair[pos.pair];
-      floatingUsd += calcPositionPnlUsd(pos, q).profitUsd;
+      const q = quotesByPair[pos.pair] ?? getPairQuotes(pos.pair, 0);
+      floatingUsd += q.mid > 0 ? calcPositionPnlUsd(pos, q).profitUsd : 0;
       usedMarginUsd += calcMarginRequiredUsd(pos.pair, pos.lots, pos.openPrice, account.leverage);
     }
     const equityUsd = account.balanceUsd + floatingUsd;
@@ -613,8 +674,12 @@ export function Mt5Terminal({
   const executeMarketOrder = useCallback(
     (side: Mt5OrderSide, customLots?: number, customSl?: number | null, customTp?: number | null) => {
       const lots = Math.max(0.01, Math.min(20, Number((customLots ?? lotSize).toFixed(2))));
-      const spec = PAIR_SPECS[signalPair];
+      const spec = getInstrumentSpec(signalPair);
       const q = quotesByPair[signalPair];
+      if (!q || q.mid <= 0 || q.bid <= 0 || q.ask <= 0) {
+        showNotice(`Waiting for live ${signalPair} quote — execution paused to prevent stale fills.`);
+        return;
+      }
       const openPrice = side === 'BUY' ? q.ask : q.bid;
       const reqMargin = calcMarginRequiredUsd(signalPair, lots, openPrice, account.leverage);
 
@@ -675,8 +740,12 @@ export function Mt5Terminal({
   // Place order from New Order tab (market or pending)
   const submitTicketOrder = useCallback(
     (side: Mt5OrderSide) => {
-      const spec = PAIR_SPECS[signalPair];
+      const spec = getInstrumentSpec(signalPair);
       const q = quotesByPair[signalPair];
+      if (orderMode === 'market' && (!q || q.mid <= 0 || q.bid <= 0 || q.ask <= 0)) {
+        showNotice(`Waiting for live ${signalPair} quote — execution paused to prevent stale fills.`);
+        return;
+      }
       const refPrice =
         orderMode === 'market'
           ? side === 'BUY'
@@ -744,6 +813,13 @@ export function Mt5Terminal({
         if (idx === -1) return prev;
         const pos = prev.positions[idx];
         const q = quotesByPair[pos.pair];
+        if (!q || q.mid <= 0 || q.bid <= 0 || q.ask <= 0) {
+          window.setTimeout(
+            () => showNotice(`Waiting for live ${pos.pair} quote before closing #${pos.ticket}.`),
+            0,
+          );
+          return prev;
+        }
         const { exitPrice, pips, profitUsd } = calcPositionPnlUsd(pos, q);
         const nextPositions = prev.positions.filter((p) => p.ticket !== ticket);
         const closed = {
@@ -779,6 +855,17 @@ export function Mt5Terminal({
   const closeAllPositions = useCallback(() => {
     setAccount((prev) => {
       if (prev.positions.length === 0) return prev;
+      const missingQuote = prev.positions.find((pos) => {
+        const q = quotesByPair[pos.pair];
+        return !q || q.mid <= 0 || q.bid <= 0 || q.ask <= 0;
+      });
+      if (missingQuote) {
+        window.setTimeout(
+          () => showNotice(`Waiting for live ${missingQuote.pair} quote before closing all positions.`),
+          0,
+        );
+        return prev;
+      }
       let bal = prev.balanceUsd;
       const nowIso = new Date().toISOString();
       const closedList = prev.positions.map((pos) => {
@@ -831,7 +918,7 @@ export function Mt5Terminal({
         ...prev,
         positions: prev.positions.map((p) => {
           if (p.ticket !== ticket) return p;
-          const spec = PAIR_SPECS[p.pair];
+          const spec = getInstrumentSpec(p.pair);
           return {
             ...p,
             sl: slNum !== null && Number.isFinite(slNum) && slNum > 0 ? Number(slNum.toFixed(spec.decimals)) : null,
@@ -852,7 +939,11 @@ export function Mt5Terminal({
         showNotice(`Cooldown active — wait or press Reset before placing orders.`);
         return;
       }
-      const spec = PAIR_SPECS[signalPair];
+      if (!hasLiveQuote) {
+        showNotice(`Waiting for live ${signalPair} quote — execution paused to prevent stale fills.`);
+        return;
+      }
+      const spec = getInstrumentSpec(signalPair);
       const dir = shieldOverlay.planDirection;
       const triggerRaw =
         kind === 'limit' ? shieldOverlay.pullbackLimitPrice : shieldOverlay.confirmStopPrice;
@@ -908,11 +999,15 @@ export function Mt5Terminal({
           (tp ? ` · TP ${formatPrice(tp, signalPair)}` : ''),
       );
     },
-    [shieldOverlay, signalPair, lotSize, activePreset, showNotice],
+    [shieldOverlay, signalPair, lotSize, activePreset, showNotice, hasLiveQuote],
   );
 
   const movePairSlToBe = useCallback(() => {
-    const spec = PAIR_SPECS[signalPair];
+    if (!hasLiveQuote) {
+      showNotice(`Waiting for live ${signalPair} quote before moving SL to BE.`);
+      return;
+    }
+    const spec = getInstrumentSpec(signalPair);
     const openOnPair = account.positions.filter((p) => p.pair === signalPair);
     if (openOnPair.length === 0) {
       showNotice(`No open ${signalPair} position to move SL to BE.`);
@@ -930,7 +1025,7 @@ export function Mt5Terminal({
       }),
     }));
     showNotice(`Moved SL to Break-Even (+spread cushion) on ${openOnPair.length} ${signalPair} trade${openOnPair.length === 1 ? '' : 's'}`);
-  }, [signalPair, account.positions, activeQuotes.spreadPips, showNotice]);
+  }, [signalPair, account.positions, activeQuotes.spreadPips, showNotice, hasLiveQuote]);
 
   const resetPracticeAccount = useCallback(
     (balanceUsd: number) => {
@@ -1048,8 +1143,8 @@ export function Mt5Terminal({
       return;
     }
 
-    // Apply live interpolated price + real interbank spread to forming bar reference
-    const spec = PAIR_SPECS[signalPair];
+    // Apply live interpolated price + real interbank/exchange spread to forming bar reference
+    const spec = getInstrumentSpec(signalPair);
     const halfSpread = Math.max(spec.pipSize * 0.05, (activeQuotes.ask - activeQuotes.bid) / 2);
     const displayQuotes: PairQuotes = {
       mid: displayMid,
@@ -1378,8 +1473,8 @@ export function Mt5Terminal({
     }
 
     // Entry Shield Anti-Chase Lines directly on the candles (direction-aligned to active signal or HTF)
-    if (shieldOverlay) {
-      const midRef = displayQuotes.mid || spec.referencePrice;
+    if (shieldOverlay && (displayQuotes.mid > 0 || rawLastBar.c > 0)) {
+      const midRef = displayQuotes.mid > 0 ? displayQuotes.mid : rawLastBar.c;
       const nearChart = (px: number) =>
         Number.isFinite(px) && px > 0 && Math.abs(px - midRef) <= Math.max(baseSpan * 1.6, spec.pipSize * 40);
       const dirTag = shieldOverlay.planDirection;
@@ -1734,7 +1829,7 @@ export function Mt5Terminal({
 
   // Ticket live preview calculations
   const ticketPreview = useMemo(() => {
-    const spec = PAIR_SPECS[signalPair];
+    const spec = getInstrumentSpec(signalPair);
     const pipVal = calcPipValuePerLotUsd(signalPair, activeQuotes.mid) * lotSize;
     const slPips = slMode === 'pips' ? Math.max(0, Number(ticketSl) || 0) : 0;
     const tpPips = slMode === 'pips' ? Math.max(0, Number(ticketTp) || 0) : 0;
@@ -1978,40 +2073,57 @@ export function Mt5Terminal({
                 <span>Ask</span>
               </div>
             </div>
-            <div className="flex-1 overflow-y-auto divide-y divide-stone-200/70 dark:divide-white/5">
-              {ALL_PAIRS.map((p) => {
-                const q = quotesByPair[p];
-                const selected = p === signalPair;
-                const openCount = account.positions.filter((pos) => pos.pair === p).length;
+            <div className="flex-1 overflow-y-auto">
+              {MARKET_CATEGORIES.map((cat) => {
+                const items = getInstrumentsByCategory(cat.id);
                 return (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => onSelectSignalPair(p)}
-                    className={`w-full px-2.5 py-2 flex items-center justify-between text-left transition-colors font-mono tabular-nums ${
-                      selected
-                        ? 'bg-amber-500/15 text-stone-950 dark:text-white'
-                        : 'hover:bg-stone-200/50 dark:hover:bg-white/5 text-stone-700 dark:text-stone-300'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-semibold flex items-center gap-1">
-                        <span>{p}</span>
-                        {openCount > 0 && (
-                          <span className="text-[9px] text-emerald-600 dark:text-emerald-400">
-                            ({openCount})
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[9.5px] text-stone-500 dark:text-stone-400">
-                        Spread {q.spreadPips.toFixed(1)}p
-                      </div>
+                  <div key={cat.id}>
+                    <div className="sticky top-0 z-10 px-2.5 py-1 bg-stone-200/90 dark:bg-[#161e1b] border-y border-stone-200 dark:border-white/10 flex items-center justify-between text-[9px] font-bold uppercase tracking-wider text-stone-600 dark:text-stone-300">
+                      <span>{cat.shortTitle}</span>
+                      <span className={cat.is24x7 ? 'text-emerald-700 dark:text-emerald-400 font-mono' : 'text-stone-500 dark:text-stone-400 font-mono'}>
+                        {cat.is24x7 ? '24/7' : items.length}
+                      </span>
                     </div>
-                    <div className="text-right text-[10px] leading-tight">
-                      <div className="text-teal-700 dark:text-teal-300">{formatPrice(q.bid, p)}</div>
-                      <div className="text-rose-600 dark:text-rose-400">{formatPrice(q.ask, p)}</div>
+                    <div className="divide-y divide-stone-200/70 dark:divide-white/5">
+                      {items.map((inst) => {
+                        const p = inst.symbol;
+                        const q = quotesByPair[p];
+                        const hasQ = q && q.mid > 0;
+                        const selected = p === signalPair;
+                        const openCount = account.positions.filter((pos) => pos.pair === p).length;
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => onSelectSignalPair(p)}
+                            className={`w-full px-2.5 py-1.5 flex items-center justify-between text-left transition-colors font-mono tabular-nums ${
+                              selected
+                                ? 'bg-amber-500/15 text-stone-950 dark:text-white'
+                                : 'hover:bg-stone-200/50 dark:hover:bg-white/5 text-stone-700 dark:text-stone-300'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-semibold flex items-center gap-1">
+                                <span>{p}</span>
+                                {openCount > 0 && (
+                                  <span className="text-[9px] text-emerald-600 dark:text-emerald-400">
+                                    ({openCount})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[9.5px] text-stone-500 dark:text-stone-400 truncate">
+                                {hasQ ? `Spr ${q.spreadPips.toFixed(1)}` : `Std ${inst.typicalSpread}`}
+                              </div>
+                            </div>
+                            <div className="text-right text-[10px] leading-tight">
+                              <div className="text-teal-700 dark:text-teal-300">{hasQ ? formatPrice(q.bid, p) : '—'}</div>
+                              <div className="text-rose-600 dark:text-rose-400">{hasQ ? formatPrice(q.ask, p) : '—'}</div>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -2046,9 +2158,14 @@ export function Mt5Terminal({
               {/* SELL Button */}
               <button
                 type="button"
+                disabled={!hasLiveQuote}
                 onClick={() => executeMarketOrder('SELL')}
-                className="flex flex-col justify-between px-2.5 sm:px-3 py-1.5 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white transition-colors min-w-[78px] sm:min-w-[92px] text-left cursor-pointer"
-                title={`Practice SELL ${lotSize.toFixed(2)} ${signalPair} @ ${formatPrice(activeQuotes.bid, signalPair)}`}
+                className="flex flex-col justify-between px-2.5 sm:px-3 py-1.5 bg-rose-600 hover:bg-rose-500 active:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors min-w-[78px] sm:min-w-[92px] text-left cursor-pointer"
+                title={
+                  hasLiveQuote
+                    ? `Practice SELL ${lotSize.toFixed(2)} ${signalPair} @ ${formatPrice(activeQuotes.bid, signalPair)}`
+                    : `Waiting for live ${signalPair} quote...`
+                }
               >
                 <span className="text-[9.5px] font-semibold opacity-90 flex items-center gap-0.5">
                   <TrendingDown className="w-2.5 h-2.5" />
@@ -2064,7 +2181,7 @@ export function Mt5Terminal({
               {/* Center Pair, Spread & Volume Stepper */}
               <div className="flex flex-col items-center justify-between px-1.5 py-1 bg-stone-50 dark:bg-[#131a18] border-x border-stone-200 dark:border-white/10 min-w-[82px]">
                 <span className="text-[9px] font-bold text-stone-700 dark:text-stone-200 leading-none">
-                  {signalPair} · {activeQuotes.spreadPips.toFixed(1)}p
+                  {hasLiveQuote ? `${signalPair} · ${activeQuotes.spreadPips.toFixed(1)}` : `${signalPair} · Live...`}
                 </span>
                 <div className="flex items-center gap-0.5">
                   <button
@@ -2097,19 +2214,26 @@ export function Mt5Terminal({
                     <Plus className="w-3 h-3" />
                   </button>
                 </div>
-                <span className="text-[9px] text-emerald-700 dark:text-emerald-300 font-semibold">
-                  {activePreset.slPips > 0
-                    ? `${activePreset.id === 'model' ? 'M ' : ''}${activePreset.slPips}/${activePreset.tpPips}p`
-                    : 'No SL/TP'}
+                <span className={`text-[9px] font-semibold ${hasLiveQuote ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                  {!hasLiveQuote
+                    ? 'Awaiting quote'
+                    : activePreset.slPips > 0
+                      ? `${activePreset.id === 'model' ? 'M ' : ''}${activePreset.slPips}/${activePreset.tpPips}p`
+                      : 'No SL/TP'}
                 </span>
               </div>
 
               {/* BUY Button */}
               <button
                 type="button"
+                disabled={!hasLiveQuote}
                 onClick={() => executeMarketOrder('BUY')}
-                className="flex flex-col justify-between px-2.5 sm:px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white transition-colors min-w-[78px] sm:min-w-[92px] text-right cursor-pointer"
-                title={`Practice BUY ${lotSize.toFixed(2)} ${signalPair} @ ${formatPrice(activeQuotes.ask, signalPair)}`}
+                className="flex flex-col justify-between px-2.5 sm:px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors min-w-[78px] sm:min-w-[92px] text-right cursor-pointer"
+                title={
+                  hasLiveQuote
+                    ? `Practice BUY ${lotSize.toFixed(2)} ${signalPair} @ ${formatPrice(activeQuotes.ask, signalPair)}`
+                    : `Waiting for live ${signalPair} quote...`
+                }
               >
                 <span className="text-[9.5px] font-semibold opacity-90 flex items-center justify-end gap-0.5">
                   <span>BUY</span>
@@ -2570,7 +2694,7 @@ export function Mt5Terminal({
                     </thead>
                     <tbody className="divide-y divide-stone-100 dark:divide-white/5">
                       {account.positions.map((pos) => {
-                        const q = quotesByPair[pos.pair];
+                        const q = quotesByPair[pos.pair] ?? getPairQuotes(pos.pair, 0);
                         const { exitPrice, pips, profitUsd } = calcPositionPnlUsd(pos, q);
                         const isEditing = editingTicket === pos.ticket;
                         return (
@@ -2811,13 +2935,17 @@ export function Mt5Terminal({
                       <span className="text-stone-500 dark:text-stone-400">Symbol</span>
                       <select
                         value={signalPair}
-                        onChange={(e) => onSelectSignalPair(e.target.value as ForexPair)}
+                        onChange={(e) => onSelectSignalPair(e.target.value)}
                         className="w-full rounded border border-stone-300 dark:border-white/15 bg-white dark:bg-[#111715] px-2 py-1.5 font-mono text-xs text-stone-900 dark:text-stone-100"
                       >
-                        {ALL_PAIRS.map((p) => (
-                          <option key={p} value={p}>
-                            {p}
-                          </option>
+                        {MARKET_CATEGORIES.map((cat) => (
+                          <optgroup key={cat.id} label={cat.title}>
+                            {getInstrumentsByCategory(cat.id).map((m) => (
+                              <option key={m.symbol} value={m.symbol}>
+                                {m.symbol} — {m.label}
+                              </option>
+                            ))}
+                          </optgroup>
                         ))}
                       </select>
                     </label>
@@ -3005,29 +3133,39 @@ export function Mt5Terminal({
                   </div>
 
                   {orderMode === 'market' ? (
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => submitTicketOrder('SELL')}
-                        className="py-2.5 px-3 rounded font-mono font-bold text-xs bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white transition-colors"
-                      >
-                        SELL by Market
-                        <div className="text-[10px] font-normal opacity-90">{formatPrice(activeQuotes.bid, signalPair)}</div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => submitTicketOrder('BUY')}
-                        className="py-2.5 px-3 rounded font-mono font-bold text-xs bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white transition-colors"
-                      >
-                        BUY by Market
-                        <div className="text-[10px] font-normal opacity-90">{formatPrice(activeQuotes.ask, signalPair)}</div>
-                      </button>
+                    <div className="space-y-1.5">
+                      {!hasLiveQuote && (
+                        <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[10px] font-mono text-amber-800 dark:text-amber-200">
+                          Waiting for live {signalPair} quote — orders paused to prevent stale fills.
+                        </div>
+                      )}
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={!hasLiveQuote}
+                          onClick={() => submitTicketOrder('SELL')}
+                          className="py-2.5 px-3 rounded font-mono font-bold text-xs bg-rose-600 hover:bg-rose-500 active:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors"
+                        >
+                          SELL by Market
+                          <div className="text-[10px] font-normal opacity-90">{formatPrice(activeQuotes.bid, signalPair)}</div>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!hasLiveQuote}
+                          onClick={() => submitTicketOrder('BUY')}
+                          className="py-2.5 px-3 rounded font-mono font-bold text-xs bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors"
+                        >
+                          BUY by Market
+                          <div className="text-[10px] font-normal opacity-90">{formatPrice(activeQuotes.ask, signalPair)}</div>
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <button
                       type="button"
+                      disabled={!hasLiveQuote}
                       onClick={() => submitTicketOrder(pendingSide(pendingType))}
-                      className="w-full py-2.5 px-3 rounded font-mono font-bold text-xs bg-amber-500 hover:bg-amber-400 text-stone-950 transition-colors"
+                      className="w-full py-2.5 px-3 rounded font-mono font-bold text-xs bg-amber-500 hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed text-stone-950 transition-colors"
                     >
                       Place {pendingLabel(pendingType)} @ {triggerInput || formatPrice(activeQuotes.mid, signalPair)}
                     </button>

@@ -88,6 +88,7 @@ interface TradeExecutionDeskProps {
   onRecordClosedPaperTrade: (result: ClosedGuardedTradeResult) => void;
   volLiq?: VolLiqAssessment | null;
   marketClosed?: boolean;
+  is24x7Instrument?: boolean;
   onNavigate?: (view: 'charts' | 'journal' | 'calculator') => void;
 }
 
@@ -252,6 +253,7 @@ export function TradeExecutionDesk({
   onRecordClosedPaperTrade,
   volLiq,
   marketClosed = false,
+  is24x7Instrument = false,
   onNavigate,
 }: TradeExecutionDeskProps) {
   const [selectedBroker, setSelectedBroker] = useState<'Standard' | 'ECN'>('Standard');
@@ -678,11 +680,13 @@ export function TradeExecutionDesk({
       id="execution-kill-desk"
       className="rounded-lg border border-stone-200 dark:border-white/10 bg-stone-50/75 dark:bg-black/25 p-4 sm:p-5 space-y-4"
     >
-      <MarketClosedDeskBanner
-        nowMs={tickNow}
-        liveFeedClosed={marketClosed}
-        onNavigate={onNavigate}
-      />
+      {!is24x7Instrument && (
+        <MarketClosedDeskBanner
+          nowMs={tickNow}
+          liveFeedClosed={marketClosed}
+          onNavigate={onNavigate}
+        />
+      )}
 
       {/* Step 1: Broker & Read-Only Feed Status */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -708,6 +712,11 @@ export function TradeExecutionDesk({
           <span className="px-2 py-0.5 text-[10px] font-mono rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
             {brokerStatus ? brokerStatus.activeFeed : 'Public 1H FX Feed'} · Read-Only
           </span>
+          {is24x7Instrument && (
+            <span className="px-2 py-0.5 text-[10px] font-mono font-bold rounded border border-emerald-500/40 bg-emerald-600 text-white">
+              24/7 LIVE
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

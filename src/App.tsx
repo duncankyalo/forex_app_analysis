@@ -14,7 +14,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { Menu, LogIn, LogOut, Database, CheckCircle2, Settings, Share2 } from 'lucide-react';
+import { Menu, LogIn, LogOut, Lock, Database, CheckCircle2, Settings, Share2 } from 'lucide-react';
 import {
   OperationType,
   auth,
@@ -95,6 +95,15 @@ import {
   saveTradingStyle,
   type TradingStyleId,
 } from './lib/tradingStyles';
+import {
+  getInstrumentsByCategory,
+  loadSavedInstrument,
+  loadSavedMarketCategory,
+  saveMarketCategory,
+  saveSelectedInstrument,
+  type MarketCategoryId,
+  type MarketInstrument,
+} from './lib/marketCatalog';
 
 const ShareAppModal = lazy(() =>
   import('./components/ShareAppModal').then((m) => ({ default: m.ShareAppModal })),
@@ -227,6 +236,12 @@ function DuncansLedgerApp() {
     }
     return 'EUR/USD';
   });
+  const [marketCategory, setMarketCategory] = useState<MarketCategoryId>(() =>
+    loadSavedMarketCategory(),
+  );
+  const [selectedInstrumentSymbol, setSelectedInstrumentSymbol] = useState<string>(() =>
+    loadSavedInstrument(),
+  );
   const [notifStatus, setNotifStatus] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   );
@@ -392,8 +407,41 @@ function DuncansLedgerApp() {
   }, [signalPair]);
 
   useEffect(() => {
+    saveMarketCategory(marketCategory);
+  }, [marketCategory]);
+
+  useEffect(() => {
+    saveSelectedInstrument(selectedInstrumentSymbol);
+  }, [selectedInstrumentSymbol]);
+
+  useEffect(() => {
     saveTradingStyle(tradingStyle);
   }, [tradingStyle]);
+
+  const handleSelectMarketCategory = useCallback(
+    (cat: MarketCategoryId) => {
+      setMarketCategory(cat);
+      const list = getInstrumentsByCategory(cat);
+      if (list.length > 0 && !list.some((i) => i.symbol === selectedInstrumentSymbol)) {
+        const first = list[0];
+        setSelectedInstrumentSymbol(first.symbol);
+        if (first.corePair) setSignalPair(first.corePair);
+      }
+    },
+    [selectedInstrumentSymbol],
+  );
+
+  const handleSelectMarketInstrument = useCallback((inst: MarketInstrument) => {
+    setMarketCategory(inst.category);
+    setSelectedInstrumentSymbol(inst.symbol);
+    if (inst.corePair) setSignalPair(inst.corePair);
+  }, []);
+
+  const handleSelectCorePair = useCallback((pair: ForexPair) => {
+    setSignalPair(pair);
+    setSelectedInstrumentSymbol(pair);
+    setMarketCategory(pair === 'XAU/USD' ? 'commodities' : 'forex');
+  }, []);
 
   // Persist local mode edits
   useEffect(() => {
@@ -1455,6 +1503,16 @@ function DuncansLedgerApp() {
               <Settings className="w-4 h-4" />
             </button>
 
+            <button
+              type="button"
+              onClick={handleLockApp}
+              title="Lock app"
+              aria-label="Lock app"
+              className="inline-flex items-center justify-center p-2 rounded-md border border-stone-200 dark:border-white/15 text-stone-700 dark:text-stone-200 hover:border-rose-500/50 hover:text-rose-600 dark:hover:text-rose-400 transition-colors shrink-0"
+            >
+              <Lock className="w-4 h-4" />
+            </button>
+
             {user ? (
               <div className="flex items-center gap-2 shrink-0">
                 <span className="hidden md:inline text-xs text-stone-600 dark:text-stone-400 truncate max-w-[140px]">
@@ -1525,7 +1583,7 @@ function DuncansLedgerApp() {
               onNavigate={setActiveView}
               nowUtc={nowUtc}
               signalPair={signalPair}
-              onSelectSignalPair={setSignalPair}
+              onSelectSignalPair={handleSelectCorePair}
               signalAlert={signalAlert}
               horizons={horizons}
               onManualPaperAction={(order) => void handleManualPaperAction(order)}
@@ -1538,6 +1596,10 @@ function DuncansLedgerApp() {
               onRefreshLiveData={() => void refreshLiveFeeds(true)}
               isRefreshingLive={isRefreshingLive}
               activeScene={activeScene}
+              marketCategory={marketCategory}
+              selectedInstrumentSymbol={selectedInstrumentSymbol}
+              onSelectMarketCategory={handleSelectMarketCategory}
+              onSelectMarketInstrument={handleSelectMarketInstrument}
             />
           )}
 
@@ -1606,7 +1668,7 @@ function DuncansLedgerApp() {
             {activeView === 'charts' && (
               <LiveChartsView
                 signalPair={signalPair}
-                onSelectSignalPair={setSignalPair}
+                onSelectSignalPair={handleSelectCorePair}
                 signalAlert={signalAlert}
                 theme={theme}
                 liveDataset={liveDataset}
@@ -1618,6 +1680,10 @@ function DuncansLedgerApp() {
                 onFullScreenChange={setChartFullScreen}
                 tradingStyle={tradingStyle}
                 onSelectTradingStyle={setTradingStyle}
+                marketCategory={marketCategory}
+                selectedInstrumentSymbol={selectedInstrumentSymbol}
+                onSelectMarketCategory={handleSelectMarketCategory}
+                onSelectMarketInstrument={handleSelectMarketInstrument}
               />
             )}
 

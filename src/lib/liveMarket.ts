@@ -16,7 +16,7 @@ export interface ScalpBar extends OhlcBar {
 }
 
 export interface LiveScalpPayload {
-  pair: ForexPair;
+  pair: string;
   interval: ScalpInterval;
   isLive: boolean;
   marketClosed: boolean;
@@ -62,7 +62,7 @@ export async function fetchLiveMarketData(): Promise<LiveMarketPayload> {
 }
 
 export async function fetchLiveScalpData(
-  pair: ForexPair,
+  pair: string,
   interval: ScalpInterval,
 ): Promise<LiveScalpPayload> {
   const resp = await fetch(
@@ -77,7 +77,7 @@ export async function fetchLiveScalpData(
 }
 
 export interface LiveQuotePayload {
-  pair: ForexPair;
+  pair: string;
   price: number;
   bid?: number;
   ask?: number;
@@ -89,7 +89,7 @@ export interface LiveQuotePayload {
   updatedAt: string;
 }
 
-export async function fetchLiveQuote(pair: ForexPair): Promise<LiveQuotePayload> {
+export async function fetchLiveQuote(pair: string): Promise<LiveQuotePayload> {
   const resp = await fetch(`/api/live-quote?pair=${encodeURIComponent(pair)}`, {
     cache: 'no-store',
   });

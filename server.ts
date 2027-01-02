@@ -10,6 +10,7 @@ import { GoogleGenAI } from '@google/genai';
 import {
   buildDjangoBlueprint,
 } from './server/djangoBlueprint.ts';
+import { findMarketInstrument } from './src/lib/marketCatalog.ts';
 import {
   closePepperstonePosition,
   fetchPepperstoneAccount,
@@ -785,18 +786,25 @@ app.get('/api/market-data', async (req, res) => {
 // ---------------------------------------------------------------------------
 const SCALP_INTERVAL_CONFIG: Record<
   string,
-  { upstreamInterval: string; range: string; ttlMs: number; aggregate4h?: boolean; labelMode: 'time' | 'datetime' | 'date' | 'month' }
+  {
+    upstreamInterval: string;
+    binanceInterval: string;
+    range: string;
+    ttlMs: number;
+    aggregate4h?: boolean;
+    labelMode: 'time' | 'datetime' | 'date' | 'month';
+  }
 > = {
-  '1m': { upstreamInterval: '1m', range: '1d', ttlMs: 4_000, labelMode: 'time' },
-  '5m': { upstreamInterval: '5m', range: '5d', ttlMs: 6_000, labelMode: 'time' },
-  '15m': { upstreamInterval: '15m', range: '5d', ttlMs: 10_000, labelMode: 'datetime' },
-  '1h': { upstreamInterval: '1h', range: '1mo', ttlMs: 20_000, labelMode: 'datetime' },
-  '4h': { upstreamInterval: '1h', range: '3mo', ttlMs: 60_000, aggregate4h: true, labelMode: 'datetime' },
-  '1d': { upstreamInterval: '1d', range: '2y', ttlMs: 180_000, labelMode: 'date' },
-  '1wk': { upstreamInterval: '1wk', range: '5y', ttlMs: 360_000, labelMode: 'date' },
-  '1mo': { upstreamInterval: '1mo', range: '10y', ttlMs: 600_000, labelMode: 'month' },
+  '1m': { upstreamInterval: '1m', binanceInterval: '1m', range: '1d', ttlMs: 4_000, labelMode: 'time' },
+  '5m': { upstreamInterval: '5m', binanceInterval: '5m', range: '5d', ttlMs: 6_000, labelMode: 'time' },
+  '15m': { upstreamInterval: '15m', binanceInterval: '15m', range: '5d', ttlMs: 10_000, labelMode: 'datetime' },
+  '1h': { upstreamInterval: '1h', binanceInterval: '1h', range: '1mo', ttlMs: 20_000, labelMode: 'datetime' },
+  '4h': { upstreamInterval: '1h', binanceInterval: '4h', range: '3mo', ttlMs: 60_000, aggregate4h: true, labelMode: 'datetime' },
+  '1d': { upstreamInterval: '1d', binanceInterval: '1d', range: '2y', ttlMs: 180_000, labelMode: 'date' },
+  '1wk': { upstreamInterval: '1wk', binanceInterval: '1w', range: '5y', ttlMs: 360_000, labelMode: 'date' },
+  '1mo': { upstreamInterval: '1mo', binanceInterval: '1M', range: '10y', ttlMs: 600_000, labelMode: 'month' },
 };
-const MAX_SCALP_CACHE_ENTRIES = 96;
+const MAX_SCALP_CACHE_ENTRIES = 160;
 const scalpCache = new Map<string, CachedEntry>();
 const scalpInFlight = new Map<string, Promise<CachedEntry>>();
 const scalpRateBuckets = new Map<string, number[]>();
@@ -837,110 +845,208 @@ function aggregateBarsTo4h(
     }));
 }
 
+async function fetchBinanceKlines(
+  pair: string,
+  binanceSymbol: string,
+  interval: string,
+  decimals: number,
+  cfg: (typeof SCALP_INTERVAL_CONFIG)[string],
+): Promise<{ bars: Array<{ ts: number; label: string; o: number; h: number; l: number; c: number }>; ageMinutes: number; source: string }> {
+  const url = `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(binanceSymbol)}&interval=${encodeURIComponent(cfg.binanceInterval)}&limit=160`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!resp.ok) {
+    throw new Error(`Binance klines returned ${resp.status} for ${pair}`);
+  }
+  const rows = (await resp.json()) as Array<Array<number | string>>;
+  if (!Array.isArray(rows) || rows.length < 30) {
+    throw new Error(`Insufficient Binance klines for ${pair} ${interval}`);
+  }
+  const bars = rows
+    .map((r) => {
+      const ts = Math.floor(Number(r[0]) / 1000);
+      const o = Number(r[1]);
+      const h = Number(r[2]);
+      const l = Number(r[3]);
+      const c = Number(r[4]);
+      if (!Number.isFinite(ts) || !Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c) || c <= 0) {
+        return null;
+      }
+      return {
+        ts,
+        label: formatBarLabel(ts, cfg.labelMode),
+        o: Number(o.toFixed(decimals)),
+        h: Number(h.toFixed(decimals)),
+        l: Number(l.toFixed(decimals)),
+        c: Number(c.toFixed(decimals)),
+      };
+    })
+    .filter((b): b is { ts: number; label: string; o: number; h: number; l: number; c: number } => b !== null);
+  if (bars.length < 30) {
+    throw new Error(`Insufficient valid Binance klines for ${pair} ${interval}`);
+  }
+  const last = bars[bars.length - 1];
+  const ageMinutes = Math.max(0, Math.round((Date.now() - last.ts * 1000) / 60_000));
+  return {
+    bars,
+    ageMinutes,
+    source: `Binance Live 24/7 ${interval} OHLC`,
+  };
+}
+
 async function fetchScalpSeries(pair: string, interval: string): Promise<CachedEntry> {
   const key = `${pair}|${interval}`;
   const existing = scalpInFlight.get(key);
   if (existing) return existing;
 
   const task = (async () => {
-    const symbol = YAHOO_PAIR_SYMBOLS[pair];
-    const cfg = SCALP_INTERVAL_CONFIG[interval];
-    const decimals = PAIR_DECIMALS[pair] ?? 5;
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(cfg.upstreamInterval)}&range=${encodeURIComponent(cfg.range)}`;
-
-    const resp = await fetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!resp.ok) {
-      throw new Error(`Feed upstream returned ${resp.status} for ${pair} ${interval}`);
+    const inst = findMarketInstrument(pair);
+    if (!inst) {
+      throw new Error(`Unsupported instrument: ${pair}`);
     }
+    const symbol = inst.yahooSymbol || YAHOO_PAIR_SYMBOLS[pair];
+    const cfg = SCALP_INTERVAL_CONFIG[interval];
+    const decimals = inst.decimals ?? PAIR_DECIMALS[pair] ?? 5;
 
-    const json = (await resp.json()) as {
-      chart?: {
-        result?: Array<{
-          timestamp?: number[];
-          meta?: { regularMarketPrice?: number; regularMarketTime?: number };
-          indicators?: {
-            quote?: Array<{
-              open?: Array<number | null>;
-              high?: Array<number | null>;
-              low?: Array<number | null>;
-              close?: Array<number | null>;
-            }>;
-          };
-        }>;
-      };
-    };
+    let sliced: Array<{ ts: number; label: string; o: number; h: number; l: number; c: number }> | null = null;
+    let ageMinutes = 0;
+    let marketClosed = false;
+    let sourceLabel = '';
 
-    const result = json?.chart?.result?.[0];
-    const quote0 = result?.indicators?.quote?.[0];
-    const rawOpens = quote0?.open ?? [];
-    const rawHighs = quote0?.high ?? [];
-    const rawLows = quote0?.low ?? [];
-    const rawCloses = quote0?.close ?? [];
-    const rawTimestamps = result?.timestamp ?? [];
-
-    const rawBars: Array<{ ts: number; o: number; h: number; l: number; c: number }> = [];
-    for (let i = 0; i < rawCloses.length; i++) {
-      const c = rawCloses[i];
-      const ts = rawTimestamps[i] ?? 0;
-      if (typeof c === 'number' && Number.isFinite(c) && c > 0 && ts > 0) {
-        const oRaw = rawOpens[i];
-        const hRaw = rawHighs[i];
-        const lRaw = rawLows[i];
-        const open = typeof oRaw === 'number' && Number.isFinite(oRaw) && oRaw > 0 ? oRaw : c;
-        const high = Math.max(open, c, typeof hRaw === 'number' && Number.isFinite(hRaw) && hRaw > 0 ? hRaw : c);
-        const low = Math.min(open, c, typeof lRaw === 'number' && Number.isFinite(lRaw) && lRaw > 0 ? lRaw : c);
-        rawBars.push({ ts, o: open, h: high, l: low, c });
+    // 24/7 Crypto: try real Binance order-book klines first, then Yahoo Finance fallback
+    if (inst.binanceSymbol) {
+      try {
+        const bn = await fetchBinanceKlines(inst.symbol, inst.binanceSymbol, interval, decimals, cfg);
+        sliced = bn.bars.slice(-160);
+        ageMinutes = bn.ageMinutes;
+        marketClosed = false;
+        sourceLabel = bn.source;
+      } catch {
+        // Fall through to Yahoo Finance real OHLC
       }
     }
 
-    const bars = cfg.aggregate4h
-      ? aggregateBarsTo4h(rawBars, decimals)
-      : rawBars.map((b) => ({
-          ts: b.ts,
-          label: formatBarLabel(b.ts, cfg.labelMode),
-          o: Number(b.o.toFixed(decimals)),
-          h: Number(b.h.toFixed(decimals)),
-          l: Number(b.l.toFixed(decimals)),
-          c: Number(b.c.toFixed(decimals)),
-        }));
+    if (!sliced) {
+      const retryRanges: Record<string, string[]> = {
+        '1m': [cfg.range, '5d'],
+        '5m': [cfg.range, '1mo'],
+        '15m': [cfg.range, '1mo'],
+        '1h': [cfg.range, '3mo'],
+      };
+      const rangesToTry = retryRanges[interval] ?? [cfg.range];
+      let lastBarsErr = `Insufficient ${interval} bars returned for ${inst.symbol}.`;
 
-    if (bars.length < 30) {
-      throw new Error(`Insufficient ${interval} bars returned for ${pair}.`);
+      for (const tryRange of rangesToTry) {
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${encodeURIComponent(cfg.upstreamInterval)}&range=${encodeURIComponent(tryRange)}`;
+
+        const resp = await fetch(url, {
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!resp.ok) {
+          lastBarsErr = `Feed upstream returned ${resp.status} for ${inst.symbol} ${interval}`;
+          continue;
+        }
+
+        const json = (await resp.json()) as {
+          chart?: {
+            result?: Array<{
+              timestamp?: number[];
+              meta?: { regularMarketPrice?: number; regularMarketTime?: number };
+              indicators?: {
+                quote?: Array<{
+                  open?: Array<number | null>;
+                  high?: Array<number | null>;
+                  low?: Array<number | null>;
+                  close?: Array<number | null>;
+                }>;
+              };
+            }>;
+          };
+        };
+
+        const result = json?.chart?.result?.[0];
+        const quote0 = result?.indicators?.quote?.[0];
+        const rawOpens = quote0?.open ?? [];
+        const rawHighs = quote0?.high ?? [];
+        const rawLows = quote0?.low ?? [];
+        const rawCloses = quote0?.close ?? [];
+        const rawTimestamps = result?.timestamp ?? [];
+
+        const rawBars: Array<{ ts: number; o: number; h: number; l: number; c: number }> = [];
+        for (let i = 0; i < rawCloses.length; i++) {
+          const c = rawCloses[i];
+          const ts = rawTimestamps[i] ?? 0;
+          if (typeof c === 'number' && Number.isFinite(c) && c > 0 && ts > 0) {
+            const oRaw = rawOpens[i];
+            const hRaw = rawHighs[i];
+            const lRaw = rawLows[i];
+            const open = typeof oRaw === 'number' && Number.isFinite(oRaw) && oRaw > 0 ? oRaw : c;
+            const high = Math.max(open, c, typeof hRaw === 'number' && Number.isFinite(hRaw) && hRaw > 0 ? hRaw : c);
+            const low = Math.min(open, c, typeof lRaw === 'number' && Number.isFinite(lRaw) && lRaw > 0 ? lRaw : c);
+            rawBars.push({ ts, o: open, h: high, l: low, c });
+          }
+        }
+
+        const bars = cfg.aggregate4h
+          ? aggregateBarsTo4h(rawBars, decimals)
+          : rawBars.map((b) => ({
+              ts: b.ts,
+              label: formatBarLabel(b.ts, cfg.labelMode),
+              o: Number(b.o.toFixed(decimals)),
+              h: Number(b.h.toFixed(decimals)),
+              l: Number(b.l.toFixed(decimals)),
+              c: Number(b.c.toFixed(decimals)),
+            }));
+
+        if (bars.length < 30) {
+          lastBarsErr = `Insufficient ${interval} bars returned for ${inst.symbol}.`;
+          continue;
+        }
+
+        sliced = bars.slice(-160);
+        const lastBar = sliced[sliced.length - 1];
+        // Fold fresher regularMarketPrice from quote metadata into the forming bar
+        const metaPrice = result?.meta?.regularMarketPrice;
+        const metaTime = result?.meta?.regularMarketTime;
+        if (typeof metaPrice === 'number' && Number.isFinite(metaPrice) && metaPrice > 0) {
+          const mp = Number(metaPrice.toFixed(decimals));
+          lastBar.c = mp;
+          if (mp > lastBar.h) lastBar.h = mp;
+          if (mp < lastBar.l) lastBar.l = mp;
+        }
+        const latestTsSec =
+          typeof metaTime === 'number' && metaTime > lastBar.ts ? metaTime : lastBar.ts;
+        ageMinutes = Math.max(0, Math.round((Date.now() - latestTsSec * 1000) / 60_000));
+        const staleThreshold =
+          interval === '1mo'
+            ? 50_000
+            : interval === '1wk'
+              ? 14_400
+              : interval === '1d'
+                ? 4_320
+                : interval === '4h'
+                  ? 300
+                  : interval === '1h'
+                    ? 90
+                    : 25;
+        marketClosed = inst.is24x7 ? false : ageMinutes > staleThreshold;
+        sourceLabel = cfg.aggregate4h
+          ? `Yahoo Finance 4H ${inst.symbol} OHLC (aggregated from 1H)`
+          : `Yahoo Finance ${interval} ${inst.symbol} OHLC`;
+        break;
+      }
+
+      if (!sliced) {
+        throw new Error(lastBarsErr);
+      }
     }
 
-    const sliced = bars.slice(-160);
     const lastBar = sliced[sliced.length - 1];
-    // Fold fresher regularMarketPrice from quote metadata into the forming bar
-    const metaPrice = result?.meta?.regularMarketPrice;
-    const metaTime = result?.meta?.regularMarketTime;
-    if (typeof metaPrice === 'number' && Number.isFinite(metaPrice) && metaPrice > 0) {
-      const mp = Number(metaPrice.toFixed(decimals));
-      lastBar.c = mp;
-      if (mp > lastBar.h) lastBar.h = mp;
-      if (mp < lastBar.l) lastBar.l = mp;
-    }
-    const latestTsSec =
-      typeof metaTime === 'number' && metaTime > lastBar.ts ? metaTime : lastBar.ts;
-    const ageMinutes = Math.max(0, Math.round((Date.now() - latestTsSec * 1000) / 60_000));
-    const staleThreshold =
-      interval === '1mo'
-        ? 50_000
-        : interval === '1wk'
-          ? 14_400
-          : interval === '1d'
-            ? 4_320
-            : interval === '4h'
-              ? 300
-              : interval === '1h'
-                ? 90
-                : 25;
-    const marketClosed = ageMinutes > staleThreshold;
-
     const entry = buildCachedEntry({
-      pair,
+      pair: inst.symbol,
       interval,
       isLive: true,
       marketClosed,
@@ -949,9 +1055,7 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
       barCount: sliced.length,
       bars: sliced,
       updatedAt: new Date().toISOString(),
-      source: cfg.aggregate4h
-        ? 'Yahoo Finance 4H FX OHLC (aggregated from 1H)'
-        : `Yahoo Finance ${interval} FX OHLC`,
+      source: sourceLabel,
     });
 
     if (!scalpCache.has(key) && scalpCache.size >= MAX_SCALP_CACHE_ENTRIES) {
@@ -970,18 +1074,20 @@ async function fetchScalpSeries(pair: string, interval: string): Promise<CachedE
 
 app.get('/api/market-scalp', async (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  if (!recordRateHit(scalpRateBuckets, ip, 60_000, 90)) {
+  if (!recordRateHit(scalpRateBuckets, ip, 60_000, 120)) {
     res.status(429).json({ error: 'Too many chart feed requests. Please wait a few seconds.' });
     return;
   }
 
-  const pair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
+  const rawPair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
+  const inst = findMarketInstrument(rawPair);
   const interval = typeof req.query.interval === 'string' ? req.query.interval.trim().toLowerCase() : '15m';
 
-  if (!Object.prototype.hasOwnProperty.call(YAHOO_PAIR_SYMBOLS, pair)) {
-    res.status(400).json({ error: `Unsupported pair: ${pair}` });
+  if (!inst) {
+    res.status(400).json({ error: `Unsupported instrument: ${rawPair}` });
     return;
   }
+  const pair = inst.symbol;
   if (!Object.prototype.hasOwnProperty.call(SCALP_INTERVAL_CONFIG, interval)) {
     res.status(400).json({ error: 'Interval must be 1m, 5m, 15m, 1h, 4h, 1d, 1wk, or 1mo.' });
     return;
@@ -1095,9 +1201,50 @@ async function fetchSwissquoteBbo(pair: string): Promise<LiveQuoteData> {
   };
 }
 
+async function fetchBinanceBookTicker(
+  pair: string,
+  binanceSymbol: string,
+  decimals: number,
+  pipSize: number,
+): Promise<LiveQuoteData> {
+  const url = `https://api.binance.com/api/v3/ticker/bookTicker?symbol=${encodeURIComponent(binanceSymbol)}`;
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(3500),
+  });
+  if (!resp.ok) throw new Error(`Binance bookTicker returned ${resp.status}`);
+  const row = (await resp.json()) as { bidPrice?: string; askPrice?: string };
+  const rawBid = Number(row?.bidPrice);
+  const rawAsk = Number(row?.askPrice);
+  if (!Number.isFinite(rawBid) || !Number.isFinite(rawAsk) || rawBid <= 0 || rawAsk <= 0) {
+    throw new Error(`Invalid Binance quote for ${pair}`);
+  }
+  const bid = Number(rawBid.toFixed(decimals));
+  const ask = Number(rawAsk.toFixed(decimals));
+  const price = Number(((bid + ask) / 2).toFixed(decimals));
+  const spreadPips = Number(Math.max(0.1, (ask - bid) / pipSize).toFixed(1));
+  return {
+    pair,
+    price,
+    bid,
+    ask,
+    spreadPips,
+    ts: Date.now(),
+    ageMinutes: 0,
+    marketClosed: false,
+    source: 'Binance Live 24/7 BBO',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 async function fetchYahooQuoteFallback(pair: string): Promise<LiveQuoteData> {
-  const symbol = YAHOO_PAIR_SYMBOLS[pair];
-  const decimals = PAIR_DECIMALS[pair] ?? 5;
+  const inst = findMarketInstrument(pair);
+  const symbol = inst?.yahooSymbol ?? YAHOO_PAIR_SYMBOLS[pair];
+  if (!symbol) throw new Error(`Unsupported instrument: ${pair}`);
+  const decimals = inst?.decimals ?? PAIR_DECIMALS[pair] ?? 5;
+  const pipSize = inst?.pipSize ?? PAIR_PIP_SIZE[pair] ?? 0.0001;
+  const defaultSpreadPips =
+    inst?.typicalSpreadPips ?? (pair === 'XAU/USD' ? 3.5 : pair.includes('JPY') ? 1.4 : 1.2);
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1m&range=1m`;
   const resp = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0' },
@@ -1110,6 +1257,7 @@ async function fetchYahooQuoteFallback(pair: string): Promise<LiveQuoteData> {
         meta?: {
           regularMarketPrice?: number;
           regularMarketTime?: number;
+          marketState?: string;
         };
       }>;
     };
@@ -1119,8 +1267,6 @@ async function fetchYahooQuoteFallback(pair: string): Promise<LiveQuoteData> {
   if (typeof rawPrice !== 'number' || !Number.isFinite(rawPrice) || rawPrice <= 0) {
     throw new Error(`No live price returned for ${pair}`);
   }
-  const pipSize = PAIR_PIP_SIZE[pair] ?? 0.0001;
-  const defaultSpreadPips = pair === 'XAU/USD' ? 3.5 : pair.includes('JPY') ? 1.4 : 1.2;
   const half = (defaultSpreadPips * pipSize) / 2;
   const price = Number(rawPrice.toFixed(decimals));
   const bid = Number((price - half).toFixed(decimals));
@@ -1130,58 +1276,79 @@ async function fetchYahooQuoteFallback(pair: string): Promise<LiveQuoteData> {
       ? meta.regularMarketTime * 1000
       : Date.now();
   const ageMinutes = Math.max(0, Math.round((Date.now() - tsMs) / 60_000));
+  const state = String(meta?.marketState || '').toUpperCase();
+  const marketClosed = inst?.is24x7
+    ? false
+    : state === 'CLOSED' || state === 'POSTPOST' || state === 'PREPRE' || ageMinutes > 25;
   return {
-    pair,
+    pair: inst?.symbol ?? pair,
     price,
     bid,
     ask,
     spreadPips: defaultSpreadPips,
     ts: tsMs,
     ageMinutes,
-    marketClosed: ageMinutes > 25,
+    marketClosed,
     source: 'Yahoo Finance',
     updatedAt: new Date().toISOString(),
   };
 }
 
 async function fetchLiveSpotQuote(pair: string): Promise<{ entry: CachedEntry; data: LiveQuoteData }> {
-  const cached = liveQuoteCache.get(pair);
+  const inst = findMarketInstrument(pair);
+  const key = inst?.symbol ?? pair;
+  const cached = liveQuoteCache.get(key);
   if (cached && Date.now() - cached.entry.ts < LIVE_QUOTE_TTL_MS) {
     return cached;
   }
-  const existing = liveQuoteInFlight.get(pair);
+  const existing = liveQuoteInFlight.get(key);
   if (existing) return existing;
 
   const task = (async () => {
     let data: LiveQuoteData;
-    try {
-      data = await fetchSwissquoteBbo(pair);
-    } catch {
-      data = await fetchYahooQuoteFallback(pair);
+    if (inst?.binanceSymbol) {
+      // 24/7 Crypto: Binance live order-book bid/ask primary, Yahoo Finance fallback
+      try {
+        data = await fetchBinanceBookTicker(inst.symbol, inst.binanceSymbol, inst.decimals, inst.pipSize);
+      } catch {
+        data = await fetchYahooQuoteFallback(inst.symbol);
+      }
+    } else if (inst?.corePair || Object.prototype.hasOwnProperty.call(PAIR_PIP_SIZE, key)) {
+      // Core FX & Gold: Swissquote live BBO primary, Yahoo Finance fallback
+      try {
+        data = await fetchSwissquoteBbo(key);
+      } catch {
+        data = await fetchYahooQuoteFallback(key);
+      }
+    } else {
+      // Metals/Energy, Global Indices, African & Exotics: real Yahoo Finance quote
+      data = await fetchYahooQuoteFallback(key);
     }
     const entry = buildCachedEntry(data);
     const wrapped = { entry, data };
-    liveQuoteCache.set(pair, wrapped);
+    liveQuoteCache.set(key, wrapped);
     return wrapped;
   })().finally(() => {
-    liveQuoteInFlight.delete(pair);
+    liveQuoteInFlight.delete(key);
   });
 
-  liveQuoteInFlight.set(pair, task);
+  liveQuoteInFlight.set(key, task);
   return task;
 }
 
 app.get('/api/live-quote', async (req, res) => {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  if (!recordRateHit(liveQuoteRateBuckets, ip, 60_000, 240)) {
+  if (!recordRateHit(liveQuoteRateBuckets, ip, 60_000, 300)) {
     res.status(429).json({ error: 'Too many quote requests.' });
     return;
   }
-  const pair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
-  if (!Object.prototype.hasOwnProperty.call(YAHOO_PAIR_SYMBOLS, pair)) {
-    res.status(400).json({ error: `Unsupported pair: ${pair}` });
+  const rawPair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
+  const inst = findMarketInstrument(rawPair);
+  if (!inst) {
+    res.status(400).json({ error: `Unsupported instrument: ${rawPair}` });
     return;
   }
+  const pair = inst.symbol;
   const cached = liveQuoteCache.get(pair);
   try {
     const { entry } = await fetchLiveSpotQuote(pair);
@@ -1197,12 +1364,85 @@ app.get('/api/live-quote', async (req, res) => {
 });
 
 // Low-battery persistent SSE tick stream (pushes real interbank ticks as they change)
-app.get('/api/live-quote-stream', (req, res) => {
-  const pair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
-  if (!Object.prototype.hasOwnProperty.call(YAHOO_PAIR_SYMBOLS, pair)) {
-    res.status(400).json({ error: `Unsupported pair: ${pair}` });
+// Live quote for any instrument in the multi-asset catalog (Forex, Crypto 24/7, Metals, Indices, Exotics)
+const catalogQuoteCache = new Map<string, { ts: number; data: Record<string, unknown> }>();
+
+app.get('/api/market-catalog-quote', async (req, res) => {
+  const symbol = String(req.query.symbol || '').trim().toUpperCase();
+  const inst = findMarketInstrument(symbol);
+  if (!inst) {
+    res.status(400).json({ error: 'Unknown instrument symbol', available: false });
     return;
   }
+  const cached = catalogQuoteCache.get(inst.symbol);
+  if (cached && Date.now() - cached.ts < 20_000) {
+    res.json(cached.data);
+    return;
+  }
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(inst.yahooSymbol)}?interval=15m&range=2d`;
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!resp.ok) {
+      res.status(502).json({ symbol: inst.symbol, available: false, marketClosed: !inst.is24x7 });
+      return;
+    }
+    const json = (await resp.json()) as {
+      chart?: {
+        result?: Array<{
+          meta?: {
+            regularMarketPrice?: number;
+            chartPreviousClose?: number;
+            previousClose?: number;
+            currency?: string;
+            marketState?: string;
+          };
+        }>;
+      };
+    };
+    const meta = json.chart?.result?.[0]?.meta;
+    const price = Number(meta?.regularMarketPrice ?? 0);
+    const prev = Number(meta?.chartPreviousClose ?? meta?.previousClose ?? 0);
+    if (!Number.isFinite(price) || price <= 0) {
+      res.json({ symbol: inst.symbol, price: 0, changePct: null, currency: 'USD', marketClosed: !inst.is24x7, available: false });
+      return;
+    }
+    const changePct = prev > 0 ? ((price - prev) / prev) * 100 : null;
+    const state = String(meta?.marketState || '').toUpperCase();
+    const marketClosed = inst.is24x7 ? false : state === 'CLOSED' || state === 'POSTPOST' || state === 'PREPRE';
+    const data = {
+      symbol: inst.symbol,
+      label: inst.label,
+      category: inst.category,
+      price,
+      changePct,
+      currency: meta?.currency || 'USD',
+      marketClosed,
+      is24x7: inst.is24x7,
+      available: true,
+      updatedAt: new Date().toISOString(),
+    };
+    catalogQuoteCache.set(inst.symbol, { ts: Date.now(), data });
+    res.json(data);
+  } catch {
+    if (cached) {
+      res.json(cached.data);
+      return;
+    }
+    res.status(502).json({ symbol: inst.symbol, available: false, marketClosed: !inst.is24x7 });
+  }
+});
+
+app.get('/api/live-quote-stream', (req, res) => {
+  const rawPair = typeof req.query.pair === 'string' ? req.query.pair.trim().toUpperCase() : 'EUR/USD';
+  const inst = findMarketInstrument(rawPair);
+  if (!inst) {
+    res.status(400).json({ error: `Unsupported instrument: ${rawPair}` });
+    return;
+  }
+  const pair = inst.symbol;
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -2094,23 +2334,14 @@ setInterval(() => {
 }, 5 * 60_000).unref();
 
 app.get('/api/access/status', (req, res) => {
-  const authHeader = req.headers.authorization || '';
-  let unlocked = false;
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const parsed = verifySignedPayload<{ scope: string; exp: number }>(token);
-    if (parsed && parsed.scope === 'ledger_access' && parsed.exp > Date.now()) {
-      unlocked = true;
-    }
-  }
+  const unlocked = verifyLedgerAccessBearer(req.headers.authorization || '');
   const envConfigured = Boolean((process.env.SITE_ACCESS_CODE || '').trim());
   const configured = isPasscodeConfigured();
   res.json({
     unlocked,
     configured,
     envConfigured,
-    needsSetup: false,
-    humanOnly: true,
+    needsSetup: !configured,
   });
 });
 
@@ -2131,7 +2362,7 @@ app.post('/api/access/verify-human', (req, res) => {
     res.status(400).json({ error: cap.error });
     return;
   }
-  const sessionToken = signPayload({ scope: 'ledger_access', exp: Date.now() + 24 * 3600_000 });
+  const sessionToken = signPayload({ scope: 'ledger_access', exp: Date.now() + 12 * 3600_000 });
   res.json({ ok: true, token: sessionToken });
 });
 

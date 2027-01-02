@@ -1,5 +1,4 @@
-import type { ForexPair } from '../types/trading';
-import { PAIR_SPECS } from './forexMath';
+import { getInstrumentSpec } from './marketCatalog';
 import type { ScalpSignalResult } from './scalpEngine';
 import type { SessionInfo } from './entryShield';
 
@@ -92,14 +91,14 @@ export const VOL_LIQ_PLAYBOOK: VolLiqPlaybookRow[] = [
 ];
 
 export function assessVolatilityAndLiquidity(params: {
-  pair: ForexPair;
+  pair: string;
   signal: ScalpSignalResult;
   session: SessionInfo;
   marketClosed: boolean;
   liveSpreadPips?: number | null;
 }): VolLiqAssessment {
   const { pair, signal, session, marketClosed, liveSpreadPips } = params;
-  const spec = PAIR_SPECS[pair];
+  const spec = getInstrumentSpec(pair);
   const typicalSpread = Math.max(0.1, spec.typicalSpreadPips);
   const hasLiveSpread = typeof liveSpreadPips === 'number' && Number.isFinite(liveSpreadPips) && liveSpreadPips > 0;
   const effectiveSpreadPips = Number((hasLiveSpread ? liveSpreadPips : typicalSpread).toFixed(1));

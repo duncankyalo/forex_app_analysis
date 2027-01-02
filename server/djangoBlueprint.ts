@@ -1,5 +1,6 @@
 import { ALL_PAIRS, CURRENCY_LIST, PAIR_SPECS } from '../src/lib/forexMath.ts';
 import { TRADING_STYLES } from '../src/lib/tradingStyles.ts';
+import { MARKET_CATEGORIES, MARKET_INSTRUMENTS } from '../src/lib/marketCatalog.ts';
 
 export interface DjangoBlueprintFile {
   path: string;
@@ -74,6 +75,36 @@ function buildPairSpecsPy(): string {
   }).join('\n');
 }
 
+function buildMarketCategoriesPy(): string {
+  return MARKET_CATEGORIES.map((c) => `    {
+        "id": ${pyStr(c.id)},
+        "title": ${pyStr(c.title)},
+        "short_title": ${pyStr(c.shortTitle)},
+        "subtitle": ${pyStr(c.subtitle)},
+        "hours_label": ${pyStr(c.hoursLabel)},
+        "is_24x7": ${c.is24x7 ? 'True' : 'False'},
+    },`).join('\n');
+}
+
+function buildMarketInstrumentsPy(): string {
+  return MARKET_INSTRUMENTS.map((m) => `    {
+        "symbol": ${pyStr(m.symbol)},
+        "label": ${pyStr(m.label)},
+        "category": ${pyStr(m.category)},
+        "yahoo_symbol": ${pyStr(m.yahooSymbol)},
+        "tv_symbol": ${pyStr(m.tvSymbol)},
+        "binance_symbol": ${m.binanceSymbol ? pyStr(m.binanceSymbol) : 'None'},
+        "decimals": ${m.decimals},
+        "pip_size": ${m.pipSize},
+        "contract_size": ${m.contractSize},
+        "typical_spread": ${pyStr(m.typicalSpread)},
+        "typical_spread_pips": ${m.typicalSpreadPips},
+        "base": ${pyStr(m.base)},
+        "quote": ${pyStr(m.quote)},
+        "is_24x7": ${m.is24x7 ? 'True' : 'False'},
+    },`).join('\n');
+}
+
 export const DJANGO_PROJECT_TREE = `aitken_trade_django/
 ├── manage.py
 ├── requirements.txt
@@ -87,16 +118,17 @@ export const DJANGO_PROJECT_TREE = `aitken_trade_django/
 │   ├── __init__.py
 │   ├── admin.py
 │   ├── forms.py
-│   ├── middleware.py
+│   ├── middleware.py       # Access gate middleware
 │   ├── models.py
+│   ├── markets.py          # Auto-synced 5 categories & 27 instruments (FX, Crypto, Metals, Indices, Exotics)
 │   ├── trading_styles.py   # Auto-synced from app styles & 1-2% risk cap
 │   ├── services.py         # Auto-synced pairs, live-only news & candle timer
 │   ├── urls.py
-│   └── views.py            # Pair persistence, style switching & close-all
+│   └── views.py            # Category switcher, pair persistence, style switching & close-all
 ├── templates/
 │   ├── base.html
-│   ├── welcome_gate.html
-│   ├── dashboard.html      # Full Screen, style switcher, timer & inline close-all
+│   ├── welcome_gate.html   # Quick human check + private access code
+│   ├── dashboard.html      # Category/instrument switcher, Full Screen, style switcher & timer
 │   ├── funding.html
 │   ├── calculator.html
 │   ├── journal.html
@@ -325,6 +357,47 @@ application = get_wsgi_application()
       language: 'python',
       summary: 'Core app marker.',
       content: `# Core trading desk app for Aitken Trade
+`,
+    },
+    {
+      path: 'core/markets.py',
+      language: 'python',
+      summary: `Auto-synced multi-asset live catalog (${MARKET_CATEGORIES.length} category titles, ${MARKET_INSTRUMENTS.length} instruments — live Binance 24/7, Swissquote BBO & Yahoo Finance, zero simulated prices).`,
+      content: `# AUTO-GENERATED FROM src/lib/marketCatalog.ts (${syncedAt})
+# Syncs Forex, Cryptocurrency (24/7), Metals & Energy, Global Indices, and African & Exotics.
+# Live-only feeds: Binance 24/7 BBO/klines for Crypto, Swissquote BBO for core FX/Gold,
+# Yahoo Finance OHLC/quotes for Metals/Energy, Global Indices, and Exotics.
+# Zero simulated/reference fallback prices: execution is blocked until a live quote arrives.
+
+MARKET_CATEGORIES = [
+${buildMarketCategoriesPy()}
+]
+
+MARKET_INSTRUMENTS = [
+${buildMarketInstrumentsPy()}
+]
+
+CATEGORY_BY_ID = {c["id"]: c for c in MARKET_CATEGORIES}
+INSTRUMENT_BY_SYMBOL = {m["symbol"]: m for m in MARKET_INSTRUMENTS}
+
+
+def get_instruments_for_category(category_id: str | None) -> list[dict]:
+    cid = category_id if category_id in CATEGORY_BY_ID else "forex"
+    return [m for m in MARKET_INSTRUMENTS if m["category"] == cid]
+
+
+def find_instrument(symbol: str | None) -> dict:
+    return INSTRUMENT_BY_SYMBOL.get(symbol or "EUR/USD", INSTRUMENT_BY_SYMBOL["EUR/USD"])
+
+
+def get_live_feed_provider(symbol: str | None) -> str:
+    """Return the primary real live market feed for any catalog instrument."""
+    inst = find_instrument(symbol)
+    if inst.get("binance_symbol"):
+        return "binance_24x7"
+    if inst.get("category") == "forex" or inst.get("symbol") == "XAU/USD":
+        return "swissquote_bbo"
+    return "yahoo_finance"
 `,
     },
     {
@@ -586,7 +659,7 @@ ${buildPairChoicesPy()}
     {
       path: 'core/middleware.py',
       language: 'python',
-      summary: 'Server-side access gate middleware ensuring every page requires human check + access code.',
+      summary: 'Server-side access gate middleware ensuring every page requires verification.',
       content: `from django.shortcuts import redirect
 from django.urls import reverse
 
@@ -943,7 +1016,7 @@ urlpatterns = [
     {
       path: 'core/views.py',
       language: 'python',
-      summary: 'Views with persisted traded pair, 4-style switcher, live-only news calendar, inline Close All, and candle countdown API.',
+      summary: 'Views with multi-asset category switcher, persisted traded pair, 4-style switcher, live-only news, inline Close All, and candle countdown API.',
       content: `import base64
 import json
 from decimal import Decimal
@@ -953,6 +1026,7 @@ from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 from .forms import FundingLogForm, GateUnlockForm, JournalEntryForm, PositionCalcForm, SettingsForm
+from .markets import CATEGORY_BY_ID, MARKET_CATEGORIES, find_instrument, get_instruments_for_category
 from .models import FundingLog, JournalEntry, WorkspacePreference
 from .services import (
     PAIR_SYMBOLS,
@@ -1062,7 +1136,15 @@ def dashboard_view(request):
         trading_style=prefs.trading_style,
         news_events=news_events if news_is_live else [],
     )
-    market_closure = get_market_closure_state(live_closed=(signal["price"] == 0.0))
+    selected_cat = request.GET.get("category") or request.session.get("market_category") or "forex"
+    if selected_cat not in CATEGORY_BY_ID:
+        selected_cat = "forex"
+    request.session["market_category"] = selected_cat
+    cat_instruments = get_instruments_for_category(selected_cat)
+    selected_instrument = find_instrument(request.GET.get("symbol") or pair)
+    market_closure = get_market_closure_state(live_closed=(signal["price"] == 0.0 and not selected_instrument["is_24x7"]))
+    if selected_instrument["is_24x7"]:
+        market_closure = {"closed": False, "badge_label": "24/7 LIVE", "title": "Crypto Markets Open", "reason": "", "desks": []}
     open_trades = list(JournalEntry.objects.filter(outcome="OPEN"))
     open_pnl = sum((float(t.pnl) for t in open_trades), 0.0)
     open_pairs = sorted({t.pair for t in open_trades})
@@ -1072,6 +1154,10 @@ def dashboard_view(request):
         for s in TRADING_STYLES
     ]
     return render(request, "dashboard.html", {
+        "market_categories": MARKET_CATEGORIES,
+        "selected_category": CATEGORY_BY_ID[selected_cat],
+        "category_instruments": cat_instruments,
+        "selected_instrument": selected_instrument,
         "pairs": list(PAIR_SYMBOLS.keys()),
         "selected_pair": pair,
         "signal": signal,
@@ -1348,14 +1434,14 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
     {
       path: 'templates/welcome_gate.html',
       language: 'html',
-      summary: 'Editorial welcome gate with copy/paste blocking, SVG human check captcha, and private code entry.',
+      summary: 'Editorial welcome gate with SVG human check captcha and private access code.',
       content: `{% extends "base.html" %}
 {% block content %}
-<div class="grid-2" oncopy="return false" oncut="return false" onpaste="return false" oncontextmenu="return false">
+<div class="grid-2">
   <section class="card">
     <p style="color:var(--accent);font-size:12px;letter-spacing:.18em;text-transform:uppercase;">Private Trading Desk</p>
     <h1 style="font-size:44px;margin:8px 0;">Precision signals. Calm execution.</h1>
-    <p style="color:var(--muted);">Live market rates, style-aware timing (Scalping / Day / Swing / Position), 1–2% risk cap, and manual execution inside your licensed broker.</p>
+    <p style="color:var(--muted);">Multi-asset markets (Forex, 24/7 Crypto, Metals, Indices &amp; Exotics), style-aware timing, and 1–2% risk cap.</p>
     <p><strong>USD / KES:</strong> {{ usd_kes|floatformat:2 }}</p>
   </section>
   <section class="card">
@@ -1379,6 +1465,25 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
       content: `{% extends "base.html" %}
 {% block content %}
 <div class="card">
+  <!-- Multi-Asset Switcher: General category title + instruments under that title -->
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+    {% for cat in market_categories %}
+    <a href="?category={{ cat.id }}" class="tf-chip {% if cat.id == selected_category.id %}active{% endif %}">{{ cat.short_title }}</a>
+    {% endfor %}
+  </div>
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+    <div>
+      <strong style="font-size:14px;">{{ selected_category.title }}</strong>
+      <span style="color:var(--muted);font-size:12px;margin-left:8px;">{{ selected_category.subtitle }}</span>
+    </div>
+    <span class="{% if selected_category.is_24x7 %}badge-go{% else %}badge-wait{% endif %}">{{ selected_category.hours_label }}</span>
+  </div>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+    {% for inst in category_instruments %}
+    <a href="?category={{ selected_category.id }}&amp;symbol={{ inst.symbol }}&amp;pair={{ inst.symbol }}" class="tf-chip {% if inst.symbol == selected_instrument.symbol %}active{% endif %}">{{ inst.symbol }}</a>
+    {% endfor %}
+  </div>
+
   <!-- Single-row toolbar: Pair + Style + Candle Timer on left, Open Trades / Close All / Reset pinned -->
   <div class="fs-toolbar">
     <form method="get" style="display:flex;align-items:center;gap:8px;margin:0;">
@@ -1621,10 +1726,15 @@ th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--bor
     files,
     syncedAt,
     syncedFeatures: [
+      `Multi-asset MT5 terminal (${MARKET_CATEGORIES.length} category titles, ${MARKET_INSTRUMENTS.length} instruments — live only)`,
+      'Universal 18-model prediction, Entry Shield, Volatility/Liquidity & session windows across ALL 27 instruments (incl. 24/7 Crypto)',
+      'Fullscreen & chart status bars dynamically match the active asset category (no Forex leaks on Crypto/Metals/Indices)',
+      'Live feeds: Binance 24/7 BBO & klines (Crypto), Swissquote BBO (FX/Gold), Yahoo Finance (Metals/Energy, Indices, Exotics)',
+      'Zero simulated/reference prices & live-quote safety lock before Buy/Sell/Pending execution',
       'Two-way timeframe ↔ trading style sync (15m/1H→Day, 4H/1D→Swing, etc.)',
       'Creative After Hours / Market Closed desk banner (holidays, weekends & feed pauses)',
       `${TRADING_STYLES.length} trading styles (${TRADING_STYLES.map((s) => s.shortLabel).join(' / ')}) with GO/WAIT/AVOID readiness`,
-      `${ALL_PAIRS.length} currency pairs & metals synced directly from live app config`,
+      `${ALL_PAIRS.length} core pairs & metals synced directly from live app config`,
       'Strict 1–2% max risk cap enforced in models, forms & signals',
       'Live-only Forex Factory news calendar (zero fake CPI fallback)',
       'Traded currency pair persistence (open trade first)',

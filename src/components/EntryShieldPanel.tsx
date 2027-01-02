@@ -16,8 +16,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type { ForexPair } from '../types/trading';
-import { formatPrice } from '../lib/forexMath';
+import { formatInstrumentPrice as formatPrice } from '../lib/marketCatalog';
 import type { ScalpInterval } from '../lib/liveMarket';
 import type { ScalpSignalResult } from '../lib/scalpEngine';
 import { evaluateEntryShield, formatCountdown } from '../lib/entryShield';
@@ -25,7 +24,7 @@ import { VOL_LIQ_PLAYBOOK } from '../lib/volatilityLiquidity';
 import { playDeskAlertChime } from '../lib/audioAlerts';
 
 interface EntryShieldPanelProps {
-  pair: ForexPair;
+  pair: string;
   interval: ScalpInterval;
   signal: ScalpSignalResult;
   matrixSignals: Partial<Record<ScalpInterval, ScalpSignalResult>>;
